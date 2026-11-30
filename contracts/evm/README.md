@@ -28,10 +28,13 @@ The two copies keep Polytope's Apache-2.0 notice and add one line saying they we
 - Deliveries (`onAccept`) and timeouts (`onPostRequestTimeout`) revert with `UnauthorizedRelayer` unless the
   relayer that submitted them is on the owner's allowlist (`setRelayer`, `isRelayer`), checked before anything is
   minted, released or refunded. The list starts empty, also after an upgrade, so whoever deploys or upgrades
-  allows the relayer in the same run. When `onAccept` reverts, Hyperbridge's `EvmHost.dispatchIncoming` deletes
-  the request's receipt and returns, and the delivery transaction itself goes through. The request so stays
+  allows the relayer in the same run. When `onAccept` reverts, the host's `dispatchIncoming` deletes the
+  request's receipt and returns, and the delivery transaction itself goes through. The request so stays
   undelivered and an allowed relayer can deliver it later. A refused timeout is put back the same way
-  (`dispatchTimeOut` restores the request commitment).
+  (`dispatchTimeOut` restores the request commitment). The host is not vendored here: see
+  [`evm/src/core/EvmHost.sol`](https://github.com/polytope-labs/hyperbridge/blob/5a8f1719bb4c2364ddb09a039d7a72acb5e5b53e/evm/src/core/EvmHost.sol)
+  in polytope-labs/hyperbridge at 5a8f1719bb4c2364ddb09a039d7a72acb5e5b53e, the commit in
+  `lib/hyperbridge-core/COMMIT`. `test/ForkRelayers.t.sol` checks both against a deployed host.
 - `renounceOwnership` always reverts with `RenounceDisabled`. The ProxyAdmin's own `renounceOwnership` is left
   as is and is never used.
 - The new state comes after Polytope's storage, so an existing proxy of their contracts can upgrade in place.
@@ -100,12 +103,13 @@ The second command reads every check back from the chain after the deployment.
 
 ## Fork test
 
-`test/ForkRelayers.t.sol` runs against deployed proxies on a fork of their chain. It shows that a relayer the
-proxies have not allowed is refused on both callbacks, that the host keeps such a delivery undelivered (no
-receipt) without reverting, and that the allowed relayer then delivers the same request. It is skipped unless
-`FORK_RPC_URL` is set:
+`test/ForkRelayers.t.sol` runs against deployed proxies on a fork of their chain. It first upgrades them, on the
+fork only, to this branch's implementation, as whoever owns their ProxyAdmin. Then the real host delivers a
+request and a timeout from a relayer the proxies have not allowed, and from the allowed one. Refused, the delivery
+leaves no receipt and the timeout is put back, without reverting, and the allowed relayer then completes both. It
+is skipped unless `FORK_RPC_URL` is set:
 
 ```sh
-FORK_RPC_URL=<rpc> RELAYER=<allowed relayer> HFT_PROXY=<token proxy> WHFT_PROXY=<wrapper proxy> \
+FORK_RPC_URL=<rpc> FORK_RELAYER=<allowed relayer> HFT_PROXY=<token proxy> WHFT_PROXY=<wrapper proxy> \
   forge test --match-contract ForkRelayersTest
 ```
