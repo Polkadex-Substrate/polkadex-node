@@ -5,6 +5,8 @@ pragma solidity ^0.8.17;
 import {Test} from "forge-std/Test.sol";
 import {ProxyAdmin} from "@openzeppelin/contracts/proxy/transparent/ProxyAdmin.sol";
 import {ERC1967Utils} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Utils.sol";
+import {StateMachine} from "@hyperbridge/core/libraries/StateMachine.sol";
+import {PolkadexHyperFungibleToken} from "../src/PolkadexHyperFungibleToken.sol";
 import {DeployMainnet} from "../script/DeployMainnet.s.sol";
 import {VerifyMainnet} from "../script/VerifyMainnet.s.sol";
 
@@ -38,9 +40,10 @@ contract MockSafe {
 /// DeployMainnet on a fork of Ethereum mainnet, against Hyperbridge's published IsmpHost and CallDispatcher and USDT,
 /// run as the launch runs it: phase 1 the wrapper alone, phase 2 the token alone against the same Safe, each followed
 /// by VerifyMainnet. Each run refuses a Safe that is not 3 of 5 with the expected owners and a proof of life and
-/// inputs it cannot trust, reads only its own inputs, and both flags false are refused. VerifyMainnet fails once a
-/// ProxyAdmin is left outside the Safe. Skipped unless MAINNET_RPC_URL is set. One test only, as the scripts read the
-/// process environment.
+/// inputs it cannot trust, a missing, zero or uneven minimum send among them, reads only its own inputs, and both
+/// flags false are refused. VerifyMainnet fails on another minimum and once a ProxyAdmin is left outside the Safe.
+/// Skipped unless MAINNET_RPC_URL is set, and expects MIN_SEND_TOKEN and MIN_SEND_WRAPPER unset in the environment.
+/// One test only, as the scripts read the process environment.
 contract DeployMainnetTest is Test {
     address internal constant ISMP_HOST = 0x620128E2B19193d6Bd244a3AC8D3bBa0541B19c3;
     address internal constant CALL_DISPATCHER = 0xE2C7e576E26E0bE7aC97c6fE925bcDAbD87c4bEd;
@@ -75,6 +78,11 @@ contract DeployMainnetTest is Test {
 
         // phase 1, the wrapper alone: the Safe and the inputs are checked, the token's inputs are not read
         flags(false, true);
+        refused(deployment, safe, "MIN_SEND_WRAPPER is missing or zero"); // not set yet
+        vm.expectRevert(bytes("MIN_SEND_WRAPPER is missing or zero"));
+        verifier.run();
+        vm.setEnv("MIN_SEND_WRAPPER", "10000"); // 0.01 USDT
+        refusedInput(deployment, safe, "MIN_SEND_WRAPPER", "0", "MIN_SEND_WRAPPER is missing or zero");
         refused(deployment, new MockSafe(singleton, owners, 2, 1), "the Safe's threshold is not 3");
         refused(deployment, new MockSafe(singleton, others, 3, 1), "a Safe owner is not in SAFE_OWNERS");
         refused(deployment, new MockSafe(singleton, owners, 3, 0), "the Safe has not executed its proof of life yet");
@@ -87,20 +95,31 @@ contract DeployMainnetTest is Test {
         );
         refusedInput(deployment, safe, "POLKADEX_PEER", "0x70616c6c5f686675", "POLKADEX_PEER is not pall_hft");
         refusedInput(deployment, safe, "WHFT_UNIT", "1000000", "WHFT_UNIT does not match USDT's decimals");
-        unused(["HFT_NAME", "HFT_SYMBOL", "HFT_FEE", "HFT_UNIT"]);
+        unused(["HFT_NAME", "HFT_SYMBOL", "HFT_FEE", "HFT_UNIT", "MIN_SEND_TOKEN"]);
         (address token, address wrapper) = deployment.run();
         assertEq(token, address(0));
+        assertEq(minAmountOf(wrapper), 10000);
         vm.setEnv("WRAPPER", vm.toString(wrapper));
         verifier.run();
+        vm.setEnv("MIN_SEND_WRAPPER", "20000"); // VerifyMainnet holds the chain to the expected minimum
+        vm.expectRevert(bytes("minimum send not set"));
+        verifier.run();
+        vm.setEnv("MIN_SEND_WRAPPER", "10000");
 
         // phase 2 later, the token alone, against the same Safe with its proof of life already done
         setInputs(owners);
+        vm.setEnv("MIN_SEND_TOKEN", "1000000000000000000"); // 1 PDEX
         flags(true, false);
         refused(deployment, new MockSafe(singleton, owners, 3, 0), "the Safe has not executed its proof of life yet");
         refusedInput(deployment, safe, "HFT_UNIT", "1", "HFT_UNIT is not 1e6");
-        unused(["USDT", "WHFT_FEE", "WHFT_UNIT", "WRAPPER"]);
+        refusedInput(deployment, safe, "MIN_SEND_TOKEN", "0", "MIN_SEND_TOKEN is missing or zero");
+        refusedInput(
+            deployment, safe, "MIN_SEND_TOKEN", "1000000000000000001", "MIN_SEND_TOKEN is not a multiple of the unit"
+        );
+        unused(["USDT", "WHFT_FEE", "WHFT_UNIT", "WRAPPER", "MIN_SEND_WRAPPER"]);
         (token, wrapper) = deployment.run();
         assertEq(wrapper, address(0));
+        assertEq(minAmountOf(token), 1e18);
         vm.setEnv("TOKEN", vm.toString(token));
         verifier.run();
 
@@ -140,10 +159,15 @@ contract DeployMainnetTest is Test {
     }
 
     /// Inputs this run must not read: reading one would revert.
-    function unused(string[4] memory names) internal {
+    function unused(string[5] memory names) internal {
         for (uint256 k = 0; k < names.length; k++) {
             vm.setEnv(names[k], "unused");
         }
+    }
+
+    /// The minimum send to Polkadex a deployed token or wrapper holds.
+    function minAmountOf(address token) internal view returns (uint256) {
+        return PolkadexHyperFungibleToken(token).minAmountOf(StateMachine.substrate(bytes4("PDEX")));
     }
 
     /// The deployment's environment apart from the two flags, with synthetic owners, relayer, collector and fees.

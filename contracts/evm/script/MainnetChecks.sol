@@ -50,16 +50,19 @@ abstract contract MainnetChecks is Script {
         string symbol;
         uint256 hftFee;
         uint256 hftUnit;
+        uint256 hftMin;
         bool deployWrapper;
         address usdt;
         uint256 whftFee;
         uint256 whftUnit;
+        uint256 whftMin;
     }
 
     /// Every input from the environment, checked: DEPLOY_TOKEN and DEPLOY_WRAPPER (both required, at least one true),
     /// each address EIP-55 checksummed and not zero, five distinct Safe owners, the relayer and the collector not the
-    /// Safe singleton, the host Ethereum mainnet's, the peer pall_hft and the units as expected. A run reads only the
-    /// inputs of what it deploys. Polkadex's state machine id comes from StateMachine, not from the environment.
+    /// Safe singleton, the host Ethereum mainnet's, the peer pall_hft, the units as expected and each minimum send not
+    /// zero and a multiple of its unit. A run reads only the inputs of what it deploys. Polkadex's state machine id
+    /// comes from StateMachine, not from the environment.
     function inputs() internal view returns (Inputs memory i) {
         i.deployToken = vm.envBool("DEPLOY_TOKEN");
         i.deployWrapper = vm.envBool("DEPLOY_WRAPPER");
@@ -86,6 +89,7 @@ abstract contract MainnetChecks is Script {
             i.hftFee = vm.envUint("HFT_FEE");
             i.hftUnit = vm.envUint("HFT_UNIT");
             require(i.hftUnit == HFT_UNIT_EXPECTED, "HFT_UNIT is not 1e6");
+            i.hftMin = minimum("MIN_SEND_TOKEN", i.hftUnit);
         }
         if (i.deployWrapper) {
             i.usdt = contractAt("USDT");
@@ -93,6 +97,7 @@ abstract contract MainnetChecks is Script {
             i.whftUnit = vm.envUint("WHFT_UNIT");
             uint256 unit = 10 ** (uint256(IERC20Metadata(i.usdt).decimals()) - USDT_DECIMALS_ON_POLKADEX);
             require(i.whftUnit == unit, "WHFT_UNIT does not match USDT's decimals");
+            i.whftMin = minimum("MIN_SEND_WRAPPER", i.whftUnit);
         }
         address singleton = singletonOf(i.safe);
         require(i.relayer != singleton && i.collector != singleton, "RELAYER or FEE_COLLECTOR is the Safe singleton");
@@ -114,15 +119,15 @@ abstract contract MainnetChecks is Script {
     }
 
     /// Everything a finished run must show: the Safe as above, and on each token it deployed the Safe as owner and as
-    /// ProxyAdmin owner, the relayer, the fee and unit, the collector, host, dispatcher and peer, no data allowed, and
-    /// USDT under the wrapper. `token` or `wrapper` is 0 when the run did not deploy it.
+    /// ProxyAdmin owner, the relayer, the fee, unit and minimum send, the collector, host, dispatcher and peer, no data
+    /// allowed, and USDT under the wrapper. `token` or `wrapper` is 0 when the run did not deploy it.
     function verify(Inputs memory i, address token, address wrapper) internal view {
         checkSafe(i);
         require((token != address(0)) == i.deployToken, "DEPLOY_TOKEN and the token address disagree");
         require((wrapper != address(0)) == i.deployWrapper, "DEPLOY_WRAPPER and the wrapper address disagree");
-        if (i.deployToken) checkToken(token, i, i.hftFee, i.hftUnit);
+        if (i.deployToken) checkToken(token, i, i.hftFee, i.hftUnit, i.hftMin);
         if (i.deployWrapper) {
-            checkToken(wrapper, i, i.whftFee, i.whftUnit);
+            checkToken(wrapper, i, i.whftFee, i.whftUnit, i.whftMin);
             WHFT w = WHFT(payable(wrapper));
             require(w.underlying() == i.usdt && !w.isWeth(), "the wrapper does not lock USDT");
         }
@@ -130,17 +135,26 @@ abstract contract MainnetChecks is Script {
     }
 
     /// One token's checks (the same selectors on the wrapper).
-    function checkToken(address token, Inputs memory i, uint256 fee, uint256 unit) internal view {
+    function checkToken(address token, Inputs memory i, uint256 fee, uint256 unit, uint256 min) internal view {
         HFT t = HFT(token);
         (bool set, uint256 setFee, uint256 setUnit) = t.feeOf(i.polkadex);
         require(t.owner() == i.safe, "the Safe does not own a token");
         require(admin(token).owner() == i.safe, "the Safe does not own a ProxyAdmin");
         require(t.isRelayer(i.relayer), "relayer not allowed");
         require(set && setFee == fee && setUnit == unit, "fee or unit not set");
+        require(t.minAmountOf(i.polkadex) == min, "minimum send not set");
         require(t.feeCollector() == i.collector, "fee collector not set");
         require(t.host() == i.host && t.dispatcher() == i.dispatcher, "host or dispatcher not set");
         require(keccak256(t.supportedChain(i.polkadex)) == keccak256(i.peer), "Polkadex peer not set");
         require(t.maxDataLength() == 0, "maxDataLength is not 0");
+    }
+
+    /// The smallest send to Polkadex in `name`, so a transfer can always arrive: a delivery below the asset's minimum
+    /// balance to a fresh account fails there, and with timeout 0 it is never refunded. Not zero, a multiple of `unit`.
+    function minimum(string memory name, uint256 unit) internal view returns (uint256 amount) {
+        amount = vm.envOr(name, uint256(0));
+        require(amount != 0, string.concat(name, " is missing or zero"));
+        require(amount % unit == 0, string.concat(name, " is not a multiple of the unit"));
     }
 
     /// The address in the environment variable `name`.

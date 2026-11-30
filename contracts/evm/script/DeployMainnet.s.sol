@@ -19,7 +19,7 @@ import {MainnetChecks} from "./MainnetChecks.sol";
 ///   1. the token implementation and its proxy if DEPLOY_TOKEN is true, and the wrapper's if DEPLOY_WRAPPER is true,
 ///      each proxy with its own ProxyAdmin and initialized in its constructor, all owned by the deployer.
 ///   2. configure (host and dispatcher, and USDT for the wrapper), addChain (the Polkadex peer), setFee,
-///      setFeeCollector and setRelayer, as the deployer.
+///      setMinAmount, setFeeCollector and setRelayer, as the deployer, so the Safe signs nothing for them either.
 ///   3. transferOwnership to the Safe on each token and on each ProxyAdmin. Ownership is single step in both,
 ///      OwnableUpgradeable on the tokens and Ownable on the OpenZeppelin 5 ProxyAdmin: the new owner does not accept,
 ///      so the Safe signs nothing here. The ProxyAdmin's own renounceOwnership is left as is and is never used. The
@@ -33,8 +33,8 @@ import {MainnetChecks} from "./MainnetChecks.sol";
 /// example before its last transferOwnership, send the same command again from the same directory with --resume
 /// added: forge sends only what is left and deploys nothing twice. Then run VerifyMainnet with the same flags, and
 /// TOKEN, WRAPPER or both. Nothing goes ahead on Polkadex until it passes.
-/// Env, all required (the HFT_ inputs only with the token, USDT and the WHFT_ inputs only with the wrapper), every
-/// address EIP-55 checksummed:
+/// Env, all required (the HFT_ inputs and MIN_SEND_TOKEN only with the token, USDT, the WHFT_ inputs and
+/// MIN_SEND_WRAPPER only with the wrapper), every address EIP-55 checksummed:
 ///   DEPLOY_TOKEN      true to deploy the PDEX token (phase 2)
 ///   DEPLOY_WRAPPER    true to deploy the USDT wrapper (phase 1). At least one of the two must be true.
 ///   SAFE              the 3 of 5 Safe that will own what is deployed and its ProxyAdmins
@@ -46,8 +46,12 @@ import {MainnetChecks} from "./MainnetChecks.sol";
 ///   POLKADEX_PEER     the module id of the pallet on Polkadex, pall_hft as 0x70616c6c5f686674
 ///   HFT_NAME, HFT_SYMBOL  the token's name and symbol
 ///   HFT_FEE, HFT_UNIT     the token's fee for sends to Polkadex and its amount unit, 1e6 (18 decimals here, 12 there)
+///   MIN_SEND_TOKEN    the smallest token send to Polkadex, in its own units, not zero and a multiple of HFT_UNIT:
+///                     1 PDEX, PDEX's existential deposit there, is 1000000000000000000
 ///   USDT              the ERC-20 the wrapper locks
 ///   WHFT_FEE, WHFT_UNIT   the wrapper's fee for sends to Polkadex, in USDT, and its amount unit, 1 for USDT
+///   MIN_SEND_WRAPPER  the smallest wrapper send to Polkadex, in USDT units, not zero and a multiple of WHFT_UNIT:
+///                     0.01 USDT, its minimum balance there, is 10000
 contract DeployMainnet is MainnetChecks {
     function run() external returns (address token, address wrapper) {
         Inputs memory i = inputs();
@@ -61,16 +65,16 @@ contract DeployMainnet is MainnetChecks {
         if (i.deployWrapper) {
             wrapper = proxy(address(new WHFT()), deployer, abi.encodeCall(WHFT.initialize, (deployer)));
         }
-        // 2. host, peer, fee, collector and relayer
+        // 2. host, peer, fee, minimum send, collector and relayer
         if (i.deployToken) {
             HFT(token).configure(HFT.ConfigOptions({host: i.host, dispatcher: i.dispatcher}));
-            settle(token, i, i.hftFee, i.hftUnit);
+            settle(token, i, i.hftFee, i.hftUnit, i.hftMin);
         }
         if (i.deployWrapper) {
             WHFT.WrappedConfigOptions memory options =
                 WHFT.WrappedConfigOptions({host: i.host, dispatcher: i.dispatcher, underlying: i.usdt, isWeth: false});
             WHFT(payable(wrapper)).configure(options);
-            settle(wrapper, i, i.whftFee, i.whftUnit);
+            settle(wrapper, i, i.whftFee, i.whftUnit, i.whftMin);
         }
         // 3. the Safe takes each deployed token and its ProxyAdmin
         if (i.deployToken) handOver(token, i.safe);
@@ -87,10 +91,11 @@ contract DeployMainnet is MainnetChecks {
         return address(new TransparentUpgradeableProxy(implementation, owner, init));
     }
 
-    /// The Polkadex peer, the fee and unit, the collector and the relayer (same selectors on both contracts).
-    function settle(address token, Inputs memory i, uint256 fee, uint256 unit) internal {
+    /// The Polkadex peer, the fee and unit, the minimum send, the collector and the relayer (same selectors on both).
+    function settle(address token, Inputs memory i, uint256 fee, uint256 unit, uint256 min) internal {
         HFT(token).addChain(i.polkadex, i.peer);
         HFT(token).setFee(i.polkadex, fee, unit);
+        HFT(token).setMinAmount(i.polkadex, min);
         HFT(token).setFeeCollector(i.collector);
         HFT(token).setRelayer(i.relayer, true);
     }

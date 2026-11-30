@@ -1,6 +1,7 @@
 // Copyright (C) Polytope Labs Ltd.
 // SPDX-License-Identifier: Apache-2.0
-// Modified by The Polkadex Authors in 2026: paid sends, size caps, an owner-set host, a relayer allowlist.
+// Modified by The Polkadex Authors in 2026: paid sends, size caps, minimum sends, an owner-set host, a relayer
+// allowlist.
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -36,8 +37,9 @@ import {BridgeFees} from "./BridgeFees.sol";
  * @notice Polytope's HyperFungibleTokenUpgradeable with paid sends: each send pays the owner-set fee for its
  * destination, in this token, to the fee collector before the burn, and reverts while either is unset. `to` is
  * capped at 32 bytes and `data` at an owner-set length, and the owner can move the token to another host. Deliveries
- * and timeouts are taken only from relayers the owner allows, and ownership cannot be renounced. The storage is the
- * upstream layout with the new state after it, so an upstream proxy can upgrade to this contract.
+ * and timeouts are taken only from relayers the owner allows, a send below the owner-set minimum for its
+ * destination reverts, and ownership cannot be renounced. The storage is the upstream layout with the new state
+ * after it, so an upstream proxy can upgrade to this contract.
  *
  * Upgradeable cross-chain fungible token that is its own bridge application. Each token deployment
  * is its own bridge application — no shared custody pool. Burns tokens on the source
@@ -127,6 +129,9 @@ contract PolkadexHyperFungibleToken is
     /// @notice Polkadex: thrown by renounceOwnership, which is disabled so the owner cannot be lost by mistake
     error RenounceDisabled();
 
+    /// @notice Polkadex: thrown when a send is below the minimum for its destination
+    error BelowMinimum(uint256 amount, uint256 minimum);
+
     /// @notice Address of the ISMP host contract on this chain
     address internal _host;
 
@@ -144,6 +149,9 @@ contract PolkadexHyperFungibleToken is
 
     /// @notice Polkadex: the relayers allowed to deliver requests and submit timeouts, after the fee state
     mapping(address => bool) private _relayers;
+
+    /// @notice Polkadex: the smallest amount a send to each destination may carry, after the allowlist (0 for none)
+    mapping(bytes => uint256) private _minAmounts;
 
     /**
      * @notice Emitted when tokens are burned and a cross-chain transfer is dispatched
@@ -176,6 +184,9 @@ contract PolkadexHyperFungibleToken is
 
     /// @notice Polkadex: the owner allowed a relayer, or removed it
     event RelayerSet(address indexed relayer, bool allowed);
+
+    /// @notice Polkadex: the owner set the minimum send to a destination
+    event MinAmountSet(bytes dest, uint256 amount);
 
     /// @notice Polkadex: a delivery or a timeout passes only when the relayer that submitted it is allowed
     modifier onlyRelayer(address relayer) {
@@ -269,6 +280,17 @@ contract PolkadexHyperFungibleToken is
     /// @notice Polkadex: whether the owner allows `relayer` to deliver requests and submit timeouts
     function isRelayer(address relayer) external view returns (bool) {
         return _relayers[relayer];
+    }
+
+    /// @notice Polkadex: sets the smallest amount a send to `dest` may carry, so it can always arrive (0 for none)
+    function setMinAmount(bytes calldata dest, uint256 amount) external onlyOwner {
+        _minAmounts[dest] = amount;
+        emit MinAmountSet(dest, amount);
+    }
+
+    /// @notice Polkadex: the smallest amount a send to `dest` may carry, 0 when there is none
+    function minAmountOf(bytes calldata dest) external view returns (uint256) {
+        return _minAmounts[dest];
     }
 
     /// @notice Polkadex: always reverts, so the owner cannot be lost by mistake
@@ -386,6 +408,9 @@ contract PolkadexHyperFungibleToken is
      * @param params The send parameters including destination, recipient, amount, and optional calldata
      */
     function send(SendParams calldata params) external payable whenNotPaused {
+        // Polkadex: the minimum for the destination, on the amount delivered, before anything moves
+        uint256 minimum = _minAmounts[params.dest];
+        if (params.amount < minimum) revert BelowMinimum(params.amount, minimum);
         // Polkadex: size caps, then the bridge fee, before the burn
         _bridgeFees.checkSize(params.to, params.data);
         (address collector, uint256 fee) = _bridgeFees.charge(params.dest, params.amount);

@@ -70,9 +70,11 @@ interface IPaidSends {
     function isRelayer(address relayer) external view returns (bool);
     function renounceOwnership() external;
     function owner() external view returns (address);
+    function setMinAmount(bytes calldata dest, uint256 amount) external;
+    function minAmountOf(bytes calldata dest) external view returns (uint256);
 }
 
-/// The fee, size, setter, host, relayer and refund cases, run against each contract behind a proxy.
+/// The fee, size, minimum, setter, host, relayer and refund cases, run against each contract behind a proxy.
 abstract contract PaidSendsTest is Test {
     event HostSet(address newHost);
 
@@ -468,6 +470,71 @@ abstract contract PaidSendsTest is Test {
         assertTrue(token.isRelayer(relayer));
     }
 
+    // A send below its destination's minimum reverts before anything moves, one at the minimum goes, the fee on top.
+    function test_RevertWhen_BelowMinimum() public {
+        setFees();
+        vm.prank(owner);
+        token.setMinAmount(polkadex, 10e6);
+        fund(user, 10e6 + FEE);
+        vm.expectRevert(abi.encodeWithSelector(HFT.BelowMinimum.selector, 10e6 - 1, 10e6));
+        send(user, params(10e6 - 1));
+        assertEq(sent().balanceOf(user), 10e6 + FEE);
+        assertEq(sent().balanceOf(collector), 0);
+        send(user, params(10e6));
+        assertEq(sent().balanceOf(user), 0);
+        assertEq(sent().balanceOf(collector), FEE);
+        assertEq(abi.decode(host.lastBody(), (HFT.Message)).amount, 10e6);
+    }
+
+    // setMinAmount is owner only and emits MinAmountSet, and zero turns the minimum off.
+    function test_SetMinAmountIsOwnerOnly() public {
+        bytes memory dest = polkadex;
+        setFees();
+        vm.expectRevert(abi.encodeWithSelector(OwnableUpgradeable.OwnableUnauthorizedAccount.selector, user));
+        vm.prank(user);
+        token.setMinAmount(polkadex, 10e6);
+        vm.expectEmit(address(token));
+        emit HFT.MinAmountSet(dest, 10e6);
+        vm.prank(owner);
+        token.setMinAmount(polkadex, 10e6);
+        assertEq(token.minAmountOf(polkadex), 10e6);
+        vm.expectEmit(address(token));
+        emit HFT.MinAmountSet(dest, 0);
+        vm.prank(owner);
+        token.setMinAmount(polkadex, 0);
+        assertEq(token.minAmountOf(polkadex), 0);
+        fund(user, 1 + FEE);
+        send(user, params(1)); // with no minimum, any amount the unit allows goes
+        assertEq(sent().balanceOf(collector), FEE);
+    }
+
+    // Each destination has its own minimum.
+    function test_MinAmountIsPerDestination() public {
+        bytes memory bsc = StateMachine.evm(56);
+        address peer = makeAddr("peer");
+        setFees();
+        vm.startPrank(owner);
+        token.addChain(bsc, abi.encodePacked(peer));
+        token.setFee(bsc, FEE, 1);
+        token.setMinAmount(polkadex, 10e6);
+        vm.stopPrank();
+        assertEq(token.minAmountOf(bsc), 0);
+        fund(user, 1e6 + FEE);
+        HFT.SendParams memory p = params(1e6);
+        vm.expectRevert(abi.encodeWithSelector(HFT.BelowMinimum.selector, 1e6, 10e6));
+        send(user, p);
+        p.dest = bsc;
+        p.to = abi.encodePacked(makeAddr("recipient"));
+        send(user, p);
+        assertEq(sent().balanceOf(user), 0);
+        vm.prank(owner);
+        token.setMinAmount(bsc, 5e6);
+        assertEq(token.minAmountOf(bsc), 5e6);
+        assertEq(token.minAmountOf(polkadex), 10e6);
+        vm.expectRevert(abi.encodeWithSelector(HFT.BelowMinimum.selector, 1e6, 5e6));
+        send(user, p);
+    }
+
     // renounceOwnership always reverts, for the owner too, so the owner stays.
     function test_RevertWhen_RenouncingOwnership() public {
         vm.expectRevert(HFT.RenounceDisabled.selector);
@@ -512,6 +579,15 @@ abstract contract PaidSendsTest is Test {
     /// The allowlist after the fee state: the mapping at `base` holds the relayer.
     function assertRelayerSlot(address proxy, uint256 base) internal view {
         assertEq(vm.load(proxy, keccak256(abi.encode(relayer, base))), bytes32(uint256(1)));
+    }
+
+    /// The minimums after the allowlist: none after an upgrade, then the mapping at `base` holds the one set.
+    function assertMinAmountSlot(address proxy, uint256 base) internal {
+        bytes memory dest = polkadex;
+        assertEq(IPaidSends(proxy).minAmountOf(polkadex), 0);
+        vm.prank(owner);
+        IPaidSends(proxy).setMinAmount(polkadex, 10e6);
+        assertEq(vm.load(proxy, keccak256(abi.encodePacked(dest, base))), bytes32(uint256(10e6)));
     }
 
     /// After an upgrade the allowlist is empty, so a delivery reverts until the owner allows the relayer, which is
@@ -604,11 +680,14 @@ contract PolkadexHyperFungibleTokenTest is PaidSendsTest {
         assertEq(upgraded.host(), address(host));
         assertEq(upgraded.dispatcher(), address(0xd15));
         assertEq(upgraded.supportedChain(polkadex), pallet);
+        assertEq(upgraded.minAmountOf(polkadex), 0);
         assertAllowlistStartsEmpty(proxy, 1e6);
         assertEq(upgraded.balanceOf(user), 501e6);
         assertFailsClosedThenPays(proxy, 501e6);
         assertEq(slots(proxy, 3), before);
         assertBridgeFeeSlots(proxy, 3);
+        assertRelayerSlot(proxy, 6);
+        assertMinAmountSlot(proxy, 7);
         assertRelayerSlot(proxy, 6);
     }
 }
@@ -713,6 +792,7 @@ contract PolkadexWrappedHyperFungibleTokenTest is PaidSendsTest {
         assertEq(upgraded.underlying(), address(usdt));
         assertFalse(upgraded.isWeth());
         assertEq(upgraded.supportedChain(polkadex), pallet);
+        assertEq(upgraded.minAmountOf(polkadex), 0);
         assertAllowlistStartsEmpty(proxy, 50e6); // the locked funds still pay out, once the relayer is allowed
         assertEq(usdt.balanceOf(user), 350e6);
         vm.prank(user);
@@ -720,6 +800,8 @@ contract PolkadexWrappedHyperFungibleTokenTest is PaidSendsTest {
         assertFailsClosedThenPays(proxy, 350e6);
         assertEq(slots(proxy, 4), before);
         assertBridgeFeeSlots(proxy, 4);
+        assertRelayerSlot(proxy, 7);
+        assertMinAmountSlot(proxy, 8);
         assertRelayerSlot(proxy, 7);
     }
 }
