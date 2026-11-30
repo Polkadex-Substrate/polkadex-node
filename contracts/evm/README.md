@@ -25,9 +25,19 @@ The two copies keep Polytope's Apache-2.0 notice and add one line saying they we
 - The owner can switch the host contract with `setHost`; `onlyHost` reads it on every call.
 - The wrapper pulls the amount plus the fee through the allowance and does not support WETH: `configure`
   refuses it.
+- Deliveries (`onAccept`) and timeouts (`onPostRequestTimeout`) revert with `UnauthorizedRelayer` unless the
+  relayer that submitted them is on the owner's allowlist (`setRelayer`, `isRelayer`), checked before anything is
+  minted, released or refunded. The list starts empty, also after an upgrade, so whoever deploys or upgrades
+  allows the relayer in the same run. When `onAccept` reverts, Hyperbridge's `EvmHost.dispatchIncoming` deletes
+  the request's receipt and returns, and the delivery transaction itself goes through. The request so stays
+  undelivered and an allowed relayer can deliver it later. A refused timeout is put back the same way
+  (`dispatchTimeOut` restores the request commitment).
+- `renounceOwnership` always reverts with `RenounceDisabled`. The ProxyAdmin's own `renounceOwnership` is left
+  as is and is never used.
 - The new state comes after Polytope's storage, so an existing proxy of their contracts can upgrade in place.
 
-`msg.value` still pays Hyperbridge's own relayer fee, and incoming transfers and timeout refunds are unchanged.
+`msg.value` still pays Hyperbridge's own relayer fee. Apart from the relayer check, incoming transfers and timeout
+refunds are unchanged.
 
 Sends use timeout 0: a transfer then never expires and arrives whenever the relayer can deliver it, so it never
 needs a refund, which is why a `to` the peer cannot credit is refused up front.
@@ -49,12 +59,12 @@ contracts import, unmodified, with their Apache-2.0 licences: hyperbridge `sdk/p
 ## Staging script
 
 `script/StageFees.s.sol` upgrades an existing token proxy and wrapper proxy to these contracts through their
-ProxyAdmins, sets the fee for sends to Polkadex, the fee collector and the `data` cap, and checks that the
-upstream state, the supply and the locked funds are unchanged. Run it as the ProxyAdmin owner. Without
-`--broadcast` it only simulates:
+ProxyAdmins, allows the relayer on each right after its upgrade, sets the fee for sends to Polkadex, the fee
+collector and the `data` cap, and checks that the upstream state, the supply and the locked funds are unchanged.
+Run it as the ProxyAdmin owner. Without `--broadcast` it only simulates:
 
 ```sh
-HFT_PROXY=<token proxy> WHFT_PROXY=<wrapper proxy> \
+HFT_PROXY=<token proxy> WHFT_PROXY=<wrapper proxy> RELAYER=<relayer> \
   forge script script/StageFees.s.sol --rpc-url <rpc> --sender <owner>
 ```
 
@@ -62,9 +72,11 @@ HFT_PROXY=<token proxy> WHFT_PROXY=<wrapper proxy> \
 |---|---|---|
 | `HFT_PROXY` | the token proxy | required |
 | `WHFT_PROXY` | the wrapper proxy | required |
+| `RELAYER` | the relayer allowed to deliver and submit timeouts | required |
 | `FEE_COLLECTOR` | the account the fees go to | the ProxyAdmin owner |
 | `HFT_FEE` | fee per send to Polkadex, in the token's units | `6e18` |
 | `WHFT_FEE` | fee per send to Polkadex, in the wrapped token's units | `1e6` |
 | `HFT_UNIT` | the token's amount unit to Polkadex | `1e6` (18 decimals to 12) |
 | `WHFT_UNIT` | the wrapped token's amount unit to Polkadex | `1` (same decimals) |
 | `MAX_DATA_LENGTH` | the longest `data` a send may carry, in bytes | `0` |
+

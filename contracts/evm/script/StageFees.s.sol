@@ -12,17 +12,19 @@ import {PolkadexHyperFungibleToken as HFT} from "../src/PolkadexHyperFungibleTok
 import {PolkadexWrappedHyperFungibleToken as WHFT} from "../src/PolkadexWrappedHyperFungibleToken.sol";
 
 /// @notice Paid sends on existing token proxies: each proxy upgrades in place to our implementation through its
-/// ProxyAdmin, then gets its fee for sends to Polkadex, the fee collector and the `data` cap. It checks that the
-/// upstream slots, owner, host, Polkadex peer, token supply and locked funds survive. Run as the ProxyAdmin owner;
-/// without --broadcast it is a dry run:
-///     HFT_PROXY=0x... WHFT_PROXY=0x... forge script script/StageFees.s.sol --rpc-url <rpc> --sender <owner>
-/// Env: HFT_PROXY and WHFT_PROXY (required), FEE_COLLECTOR (default the owner), HFT_FEE (default 6e18),
+/// ProxyAdmin and allows the relayer right after, since the allowlist starts empty, then gets its fee for sends to
+/// Polkadex, the fee collector and the `data` cap. It checks that the upstream slots, owner, host, Polkadex peer,
+/// token supply and locked funds survive. Run as the ProxyAdmin owner. Without --broadcast it is a dry run:
+///     HFT_PROXY=0x... WHFT_PROXY=0x... RELAYER=0x... \
+///         forge script script/StageFees.s.sol --rpc-url <rpc> --sender <owner>
+/// Env: HFT_PROXY, WHFT_PROXY and RELAYER (required), FEE_COLLECTOR (default the owner), HFT_FEE (default 6e18),
 /// WHFT_FEE (default 1e6), HFT_UNIT (default 1e6, 18 decimals here to 12), WHFT_UNIT (default 1),
 /// MAX_DATA_LENGTH (default 0).
 contract StageFees is Script {
     function run() external {
         address hft = vm.envAddress("HFT_PROXY");
         address payable whft = payable(vm.envAddress("WHFT_PROXY"));
+        address relayer = vm.envAddress("RELAYER");
         bytes memory polkadex = StateMachine.substrate(bytes4("PDEX"));
         address owner = admin(hft).owner();
         require(owner == msg.sender && admin(whft).owner() == owner, "run as the ProxyAdmin owner");
@@ -38,7 +40,9 @@ contract StageFees is Script {
 
         vm.startBroadcast();
         upgrade(hft, address(new HFT()));
+        HFT(hft).setRelayer(relayer, true); // the allowlist starts empty after the upgrade
         upgrade(whft, address(new WHFT()));
+        WHFT(whft).setRelayer(relayer, true);
         HFT(hft).setFee(polkadex, hftFee, hftUnit);
         HFT(hft).setFeeCollector(collector);
         HFT(hft).setMaxDataLength(maxDataLength);
@@ -49,6 +53,8 @@ contract StageFees is Script {
 
         require(kept(hft, polkadex, IERC20(hft).totalSupply()) == hftKept, "token state changed");
         require(kept(whft, polkadex, wrapped.balanceOf(whft)) == whftKept, "wrapper state changed");
+        require(HFT(hft).isRelayer(relayer) && WHFT(whft).isRelayer(relayer), "relayer not allowed");
+        console.log("relayer allowed on both", relayer);
         report("token", hft, polkadex, IERC20(hft).totalSupply());
         report("wrapper", whft, polkadex, wrapped.balanceOf(whft));
     }

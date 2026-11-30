@@ -1,6 +1,6 @@
 // Copyright (C) Polytope Labs Ltd.
 // SPDX-License-Identifier: Apache-2.0
-// Modified by The Polkadex Authors in 2026: paid sends, size caps, an owner-set host, no WETH.
+// Modified by The Polkadex Authors in 2026: paid sends, size caps, an owner-set host, no WETH, a relayer allowlist.
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -38,8 +38,9 @@ import {BridgeFees} from "./BridgeFees.sol";
  * its destination, in the underlying token, to the fee collector before the lock, and reverts while either is
  * unset, so the allowance must cover the amount plus the fee. `send` no longer wraps native ETH (that path skipped
  * the token fee) and `configure` refuses WETH; msg.value pays Hyperbridge only. `to` is capped at 32 bytes and `data` at an owner-set length,
- * and the owner can move the wrapper to another host. The storage is the upstream layout with the new state after
- * it, so an upstream proxy can upgrade to this contract.
+ * and the owner can move the wrapper to another host. Deliveries and timeouts are taken only from relayers the owner
+ * allows, and ownership cannot be renounced. The storage is the upstream layout with the new state after it, so an
+ * upstream proxy can upgrade to this contract.
  *
  * Upgradeable cross-chain wrapper for existing ERC20 tokens.
  * Locks the underlying token on the source chain and mints/unlocks on the destination chain.
@@ -96,6 +97,12 @@ contract PolkadexWrappedHyperFungibleToken is
      */
     error UnauthorizedSource();
 
+    /// @notice Polkadex: thrown when a delivery or a timeout comes from a relayer the owner has not allowed
+    error UnauthorizedRelayer(address relayer);
+
+    /// @notice Polkadex: thrown by renounceOwnership, which is disabled so the owner cannot be lost by mistake
+    error RenounceDisabled();
+
     /// @notice Address of the ISMP host contract on this chain
     address internal _host;
 
@@ -116,6 +123,9 @@ contract PolkadexWrappedHyperFungibleToken is
 
     /// @notice Polkadex: fees, fee collector and `data` cap, after the upstream storage
     BridgeFees.Config internal _bridgeFees;
+
+    /// @notice Polkadex: the relayers allowed to deliver requests and submit timeouts, after the fee state
+    mapping(address => bool) private _relayers;
 
     /**
      * @notice Emitted when tokens are locked and a cross-chain transfer is dispatched
@@ -145,6 +155,15 @@ contract PolkadexWrappedHyperFungibleToken is
 
     /// @notice Polkadex: the owner moved the wrapper to another host
     event HostSet(address host);
+
+    /// @notice Polkadex: the owner allowed a relayer, or removed it
+    event RelayerSet(address indexed relayer, bool allowed);
+
+    /// @notice Polkadex: a delivery or a timeout passes only when the relayer that submitted it is allowed
+    modifier onlyRelayer(address relayer) {
+        if (!_relayers[relayer]) revert UnauthorizedRelayer(relayer);
+        _;
+    }
 
     /// @custom:oz-upgrades-unsafe-allow constructor
     constructor() {
@@ -231,6 +250,23 @@ contract PolkadexWrappedHyperFungibleToken is
         if (newHost == address(0)) revert BridgeFees.ZeroAddress();
         _host = newHost;
         emit HostSet(newHost);
+    }
+
+    /// @notice Polkadex: allows a relayer for deliveries and timeouts, or removes it. The list starts empty.
+    function setRelayer(address relayer, bool allowed) external onlyOwner {
+        if (relayer == address(0)) revert BridgeFees.ZeroAddress();
+        _relayers[relayer] = allowed;
+        emit RelayerSet(relayer, allowed);
+    }
+
+    /// @notice Polkadex: whether the owner allows `relayer` to deliver requests and submit timeouts
+    function isRelayer(address relayer) external view returns (bool) {
+        return _relayers[relayer];
+    }
+
+    /// @notice Polkadex: always reverts, so the owner cannot be lost by mistake
+    function renounceOwnership() public pure override {
+        revert RenounceDisabled();
     }
 
     /// @notice Polkadex: sets the fee for sends to `dest`, in the underlying token (zero makes them free), and the
@@ -388,7 +424,13 @@ contract PolkadexWrappedHyperFungibleToken is
      * ERC20 to the recipient. If calldata is present, executes it via the CallDispatcher.
      * @param incoming The incoming POST request containing the token transfer message
      */
-    function onAccept(IncomingPostRequest calldata incoming) external override onlyHost whenNotPaused {
+    function onAccept(IncomingPostRequest calldata incoming)
+        external
+        override
+        onlyHost
+        whenNotPaused
+        onlyRelayer(incoming.relayer)
+    {
         PostRequest calldata request = incoming.request;
 
         bytes memory expectedSource = _supportedChains[request.source];
@@ -429,7 +471,13 @@ contract PolkadexWrappedHyperFungibleToken is
      * Attempts to unwrap WETH and refund native tokens.
      * @param incoming The timed-out POST request and the relayer that submitted the timeout proof
      */
-    function onPostRequestTimeout(PostRequestTimeout calldata incoming) external override onlyHost whenNotPaused {
+    function onPostRequestTimeout(PostRequestTimeout calldata incoming)
+        external
+        override
+        onlyHost
+        whenNotPaused
+        onlyRelayer(incoming.relayer)
+    {
         PolkadexHyperFungibleToken.Message memory message =
             abi.decode(incoming.request.body, (PolkadexHyperFungibleToken.Message));
         address refundee = _toAddr(message.from);
