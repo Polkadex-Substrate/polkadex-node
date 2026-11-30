@@ -1,0 +1,140 @@
+// Copyright (C) 2026 The Polkadex Authors.
+// SPDX-License-Identifier: Apache-2.0
+pragma solidity ^0.8.17;
+
+import {Test} from "forge-std/Test.sol";
+import {ProxyAdmin} from "@openzeppelin/contracts/proxy/transparent/ProxyAdmin.sol";
+import {ERC1967Utils} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Utils.sol";
+import {DeployMainnet} from "../script/DeployMainnet.s.sol";
+import {VerifyMainnet} from "../script/VerifyMainnet.s.sol";
+
+/// Code for a mock Safe's singleton to point at.
+contract MockSingleton {}
+
+/// A stand in for the council Safe: like a Safe proxy it keeps its singleton in its first slot, then its owners,
+/// threshold and nonce.
+contract MockSafe {
+    address internal singleton;
+    address[] internal owners;
+    uint256 internal threshold;
+    uint256 public nonce;
+
+    constructor(address singleton_, address[] memory owners_, uint256 threshold_, uint256 nonce_) {
+        singleton = singleton_;
+        owners = owners_;
+        threshold = threshold_;
+        nonce = nonce_;
+    }
+
+    function getThreshold() external view returns (uint256) {
+        return threshold;
+    }
+
+    function getOwners() external view returns (address[] memory) {
+        return owners;
+    }
+}
+
+/// DeployMainnet on a fork of Ethereum mainnet, against Hyperbridge's published IsmpHost and CallDispatcher and USDT:
+/// it refuses a Safe that is not 3 of 5 with the expected owners and a proof of life, and inputs it cannot trust,
+/// then deploys with the right Safe, and VerifyMainnet passes, until a ProxyAdmin is left outside the Safe.
+/// Skipped unless MAINNET_RPC_URL is set. One test only, as the scripts read the process environment.
+contract DeployMainnetTest is Test {
+    address internal constant ISMP_HOST = 0x620128E2B19193d6Bd244a3AC8D3bBa0541B19c3;
+    address internal constant CALL_DISPATCHER = 0xE2C7e576E26E0bE7aC97c6fE925bcDAbD87c4bEd;
+    address internal constant USDT = 0xdAC17F958D2ee523a2206206994597C13D831ec7;
+    bool internal forked;
+
+    function setUp() public {
+        string memory rpc = vm.envOr("MAINNET_RPC_URL", string(""));
+        forked = bytes(rpc).length > 0;
+        if (forked) vm.createSelectFork(rpc);
+    }
+
+    function test_Fork_DeployChecksSafeAndInputsThenVerifies() public {
+        vm.skip(!forked);
+        address singleton = address(new MockSingleton());
+        address[] memory owners = new address[](5);
+        for (uint256 k = 0; k < owners.length; k++) {
+            owners[k] = makeAddr(string.concat("owner ", vm.toString(k)));
+        }
+        address[] memory others = new address[](5);
+        for (uint256 k = 0; k < others.length; k++) {
+            others[k] = k == 4 ? makeAddr("someone else") : owners[k];
+        }
+        setInputs(owners);
+        DeployMainnet deployment = new DeployMainnet();
+
+        refused(deployment, new MockSafe(singleton, owners, 2, 1), "the Safe's threshold is not 3");
+        refused(deployment, new MockSafe(singleton, others, 3, 1), "a Safe owner is not in SAFE_OWNERS");
+        refused(deployment, new MockSafe(singleton, owners, 3, 0), "the Safe has not executed its proof of life yet");
+        refused(deployment, new MockSafe(address(0), owners, 3, 1), "SAFE is not a Safe proxy");
+        MockSafe safe = new MockSafe(singleton, owners, 3, 1);
+        refusedInput(
+            deployment, safe, "RELAYER", vm.toLowercase(vm.toString(makeAddr("relayer"))), "RELAYER is not checksummed"
+        );
+        refusedInput(
+            deployment, safe, "FEE_COLLECTOR", vm.toString(singleton), "RELAYER or FEE_COLLECTOR is the Safe singleton"
+        );
+        refusedInput(deployment, safe, "POLKADEX_PEER", "0x70616c6c5f686675", "POLKADEX_PEER is not pall_hft");
+        refusedInput(deployment, safe, "HFT_UNIT", "1", "HFT_UNIT is not 1e6");
+        refusedInput(deployment, safe, "WHFT_UNIT", "1000000", "WHFT_UNIT does not match USDT's decimals");
+
+        (address token, address wrapper) = deployment.run();
+        vm.setEnv("TOKEN", vm.toString(token));
+        vm.setEnv("WRAPPER", vm.toString(wrapper));
+        VerifyMainnet verifier = new VerifyMainnet();
+        verifier.run();
+
+        // a run that stopped before its last transferOwnership leaves a ProxyAdmin outside the Safe
+        ProxyAdmin wrapperAdmin = ProxyAdmin(address(uint160(uint256(vm.load(wrapper, ERC1967Utils.ADMIN_SLOT)))));
+        address elsewhere = makeAddr("deployer");
+        vm.prank(address(safe));
+        wrapperAdmin.transferOwnership(elsewhere);
+        vm.expectRevert(bytes("the Safe does not own a ProxyAdmin"));
+        verifier.run();
+    }
+
+    /// The deployment refuses `safe` with `reason`, before it sends anything.
+    function refused(DeployMainnet deployment, MockSafe safe, string memory reason) internal {
+        vm.setEnv("SAFE", vm.toString(address(safe)));
+        vm.expectRevert(bytes(reason));
+        deployment.run();
+    }
+
+    /// With the right Safe, the deployment refuses `value` for the input `name` with `reason`, then the input is put back.
+    function refusedInput(
+        DeployMainnet deployment,
+        MockSafe safe,
+        string memory name,
+        string memory value,
+        string memory reason
+    ) internal {
+        string memory kept = vm.envString(name);
+        vm.setEnv(name, value);
+        refused(deployment, safe, reason);
+        vm.setEnv(name, kept);
+    }
+
+    /// The deployment's environment, with synthetic owners, relayer, collector and fees.
+    function setInputs(address[] memory owners) internal {
+        string memory list = vm.toString(owners[0]);
+        for (uint256 k = 1; k < owners.length; k++) {
+            list = string.concat(list, ",", vm.toString(owners[k]));
+        }
+        vm.setEnv("SAFE_OWNERS", list);
+        vm.setEnv("RELAYER", vm.toString(makeAddr("relayer")));
+        vm.setEnv("FEE_COLLECTOR", vm.toString(makeAddr("collector")));
+        vm.setEnv("ISMP_HOST", vm.toString(ISMP_HOST));
+        vm.setEnv("CALL_DISPATCHER", vm.toString(CALL_DISPATCHER));
+        vm.setEnv("POLKADEX_PEER", "0x70616c6c5f686674");
+        vm.setEnv("HFT_NAME", "Polkadex");
+        vm.setEnv("HFT_SYMBOL", "PDEX");
+        vm.setEnv("HFT_FEE", "6000000000000000000");
+        vm.setEnv("HFT_UNIT", "1000000");
+        vm.setEnv("DEPLOY_WRAPPER", "true");
+        vm.setEnv("USDT", vm.toString(USDT));
+        vm.setEnv("WHFT_FEE", "1000000");
+        vm.setEnv("WHFT_UNIT", "1");
+    }
+}

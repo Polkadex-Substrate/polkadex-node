@@ -88,20 +88,37 @@ HFT_PROXY=<token proxy> WHFT_PROXY=<wrapper proxy> RELAYER=<relayer> \
 `script/DeployMainnet.s.sol` deploys the token, and the USDT wrapper when `DEPLOY_WRAPPER` is true, each behind a
 proxy with its own ProxyAdmin. The deployer runs it with their own key (`--ledger`, or `--interactives 1`),
 configures everything, then hands each token and each ProxyAdmin to the Safe with `transferOwnership`. Both are
-single step, so the Safe signs nothing during the deployment. The script then checks that the Safe owns all four,
-the relayer is allowed, and the fee, collector, host, dispatcher and Polkadex peer are set, with `maxDataLength` 0.
-Every input comes from the environment, listed at the top of the script. Without `--broadcast` it only simulates.
-To send, with each gas limit taken from the chain's own estimate times 1.3:
+single step, so the Safe signs nothing during the deployment. Every input comes from the environment, listed at
+the top of the script, and `script/MainnetChecks.sol` checks them all before anything is sent: addresses EIP-55
+checksummed and not zero, the relayer and the collector not the Safe singleton, the host Ethereum mainnet's
+(`EVM-1`), the peer `pall_hft`, and the units 1e6 for the token and 1 for USDT. Polkadex's state machine id comes
+from `StateMachine`, not from the environment.
 
-```sh
-forge script script/DeployMainnet.s.sol --rpc-url <ethereum rpc> --ledger --sender <deployer> \
-  --broadcast --slow --skip-simulation --gas-estimate-multiplier 130
-forge script script/DeployMainnet.s.sol --sig "check(address,address)" <token> <wrapper> --rpc-url <ethereum rpc>
-```
+The Safe must be 3 of 5 with exactly the five `SAFE_OWNERS`, and its nonce must be at least 1. That nonce is the
+proof of life: before the deployment the owners sign and execute one transaction of zero value from the Safe to
+itself. It is the one Safe signing round. A wrong Safe, or the Safe singleton, would otherwise take all four owners
+for good.
 
-The second command reads every check back from the chain after the deployment.
+1. The owners execute the proof of life from the Safe.
+2. Dry run, then send, each gas limit from the chain's own estimate times 1.3:
 
-## Fork test
+   ```sh
+   forge script script/DeployMainnet.s.sol --rpc-url <ethereum rpc> --sender <deployer>
+   forge script script/DeployMainnet.s.sol --rpc-url <ethereum rpc> --ledger --sender <deployer> \
+     --broadcast --slow --skip-simulation --gas-estimate-multiplier 130
+   ```
+
+   If the run stops part way, for example before its last `transferOwnership`, send the same command again from
+   the same directory with `--resume` added. forge then sends only what is left and deploys nothing twice.
+3. Gate: `script/VerifyMainnet.s.sol` reads everything back from the chain, read only, with the same environment.
+   It checks the Safe again, that the Safe owns both tokens and both ProxyAdmins, and the relayer, fees, units,
+   collector, host, dispatcher, peer and data cap. Nothing goes ahead on Polkadex until it passes:
+
+   ```sh
+   TOKEN=<token> WRAPPER=<wrapper> forge script script/VerifyMainnet.s.sol --rpc-url <ethereum rpc>
+   ```
+
+## Fork tests
 
 `test/ForkRelayers.t.sol` runs against deployed proxies on a fork of their chain. It first upgrades them, on the
 fork only, to this branch's implementation, as whoever owns their ProxyAdmin. Then the real host delivers a
@@ -112,4 +129,12 @@ is skipped unless `FORK_RPC_URL` is set:
 ```sh
 FORK_RPC_URL=<rpc> FORK_RELAYER=<allowed relayer> HFT_PROXY=<token proxy> WHFT_PROXY=<wrapper proxy> \
   forge test --match-contract ForkRelayersTest
+```
+
+`test/DeployMainnet.t.sol` runs DeployMainnet on a fork of Ethereum mainnet with a mock Safe. It refuses a Safe
+with the wrong threshold, owners or nonce, and inputs it cannot trust, then deploys, VerifyMainnet passes, and
+VerifyMainnet fails once a ProxyAdmin is left outside the Safe. It is skipped unless `MAINNET_RPC_URL` is set:
+
+```sh
+MAINNET_RPC_URL=<ethereum rpc> forge test --match-contract DeployMainnetTest
 ```
