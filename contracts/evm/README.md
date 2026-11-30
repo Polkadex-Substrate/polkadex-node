@@ -80,3 +80,32 @@ HFT_PROXY=<token proxy> WHFT_PROXY=<wrapper proxy> RELAYER=<relayer> \
 | `WHFT_UNIT` | the wrapped token's amount unit to Polkadex | `1` (same decimals) |
 | `MAX_DATA_LENGTH` | the longest `data` a send may carry, in bytes | `0` |
 
+## Mainnet deploy script
+
+`script/DeployMainnet.s.sol` deploys the token, and the USDT wrapper when `DEPLOY_WRAPPER` is true, each behind a
+proxy with its own ProxyAdmin. The deployer runs it with their own key (`--ledger`, or `--interactives 1`),
+configures everything, then hands each token and each ProxyAdmin to the Safe with `transferOwnership`. Both are
+single step, so the Safe signs nothing during the deployment. The script then checks that the Safe owns all four,
+the relayer is allowed, and the fee, collector, host, dispatcher and Polkadex peer are set, with `maxDataLength` 0.
+Every input comes from the environment, listed at the top of the script. Without `--broadcast` it only simulates.
+To send, with each gas limit taken from the chain's own estimate times 1.3:
+
+```sh
+forge script script/DeployMainnet.s.sol --rpc-url <ethereum rpc> --ledger --sender <deployer> \
+  --broadcast --slow --skip-simulation --gas-estimate-multiplier 130
+forge script script/DeployMainnet.s.sol --sig "check(address,address)" <token> <wrapper> --rpc-url <ethereum rpc>
+```
+
+The second command reads every check back from the chain after the deployment.
+
+## Fork test
+
+`test/ForkRelayers.t.sol` runs against deployed proxies on a fork of their chain. It shows that a relayer the
+proxies have not allowed is refused on both callbacks, that the host keeps such a delivery undelivered (no
+receipt) without reverting, and that the allowed relayer then delivers the same request. It is skipped unless
+`FORK_RPC_URL` is set:
+
+```sh
+FORK_RPC_URL=<rpc> RELAYER=<allowed relayer> HFT_PROXY=<token proxy> WHFT_PROXY=<wrapper proxy> \
+  forge test --match-contract ForkRelayersTest
+```
