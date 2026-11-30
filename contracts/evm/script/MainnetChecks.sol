@@ -45,6 +45,7 @@ abstract contract MainnetChecks is Script {
         address dispatcher;
         bytes polkadex;
         bytes peer;
+        bool deployToken;
         string name;
         string symbol;
         uint256 hftFee;
@@ -55,10 +56,14 @@ abstract contract MainnetChecks is Script {
         uint256 whftUnit;
     }
 
-    /// Every input from the environment, checked: each address EIP-55 checksummed and not zero, five distinct Safe
-    /// owners, the relayer and the collector not the Safe singleton, the host Ethereum mainnet's, the peer pall_hft and
-    /// the units as expected. Polkadex's state machine id comes from StateMachine, not from the environment.
+    /// Every input from the environment, checked: DEPLOY_TOKEN and DEPLOY_WRAPPER (both required, at least one true),
+    /// each address EIP-55 checksummed and not zero, five distinct Safe owners, the relayer and the collector not the
+    /// Safe singleton, the host Ethereum mainnet's, the peer pall_hft and the units as expected. A run reads only the
+    /// inputs of what it deploys. Polkadex's state machine id comes from StateMachine, not from the environment.
     function inputs() internal view returns (Inputs memory i) {
+        i.deployToken = vm.envBool("DEPLOY_TOKEN");
+        i.deployWrapper = vm.envBool("DEPLOY_WRAPPER");
+        require(i.deployToken || i.deployWrapper, "set DEPLOY_TOKEN, DEPLOY_WRAPPER or both to true");
         i.safe = contractAt("SAFE");
         string[] memory owners = vm.envString("SAFE_OWNERS", ",");
         require(owners.length == SAFE_OWNER_COUNT, "SAFE_OWNERS must list five owners");
@@ -75,11 +80,13 @@ abstract contract MainnetChecks is Script {
         i.dispatcher = contractAt("CALL_DISPATCHER");
         i.polkadex = StateMachine.substrate(bytes4("PDEX"));
         i.peer = vm.envBytes("POLKADEX_PEER");
-        i.name = vm.envString("HFT_NAME");
-        i.symbol = vm.envString("HFT_SYMBOL");
-        i.hftFee = vm.envUint("HFT_FEE");
-        i.hftUnit = vm.envUint("HFT_UNIT");
-        i.deployWrapper = vm.envBool("DEPLOY_WRAPPER");
+        if (i.deployToken) {
+            i.name = vm.envString("HFT_NAME");
+            i.symbol = vm.envString("HFT_SYMBOL");
+            i.hftFee = vm.envUint("HFT_FEE");
+            i.hftUnit = vm.envUint("HFT_UNIT");
+            require(i.hftUnit == HFT_UNIT_EXPECTED, "HFT_UNIT is not 1e6");
+        }
         if (i.deployWrapper) {
             i.usdt = contractAt("USDT");
             i.whftFee = vm.envUint("WHFT_FEE");
@@ -91,7 +98,6 @@ abstract contract MainnetChecks is Script {
         require(i.relayer != singleton && i.collector != singleton, "RELAYER or FEE_COLLECTOR is the Safe singleton");
         require(keccak256(IHostId(i.host).host()) == keccak256(StateMachine.evm(1)), "ISMP_HOST is not EVM-1's host");
         require(keccak256(i.peer) == keccak256(PEER), "POLKADEX_PEER is not pall_hft");
-        require(i.hftUnit == HFT_UNIT_EXPECTED, "HFT_UNIT is not 1e6");
     }
 
     /// The Safe that will own everything: threshold 3, exactly the five SAFE_OWNERS, and a nonce of at least 1, which
@@ -107,19 +113,20 @@ abstract contract MainnetChecks is Script {
         require(safe.nonce() >= 1, "the Safe has not executed its proof of life yet");
     }
 
-    /// Everything a finished deployment must show: the Safe as above, and on the token and the wrapper the Safe as
-    /// owner and as ProxyAdmin owner, the relayer, the fee and unit, the collector, host, dispatcher and peer, no data
-    /// allowed, and USDT under the wrapper. `wrapper` is 0 without one.
+    /// Everything a finished run must show: the Safe as above, and on each token it deployed the Safe as owner and as
+    /// ProxyAdmin owner, the relayer, the fee and unit, the collector, host, dispatcher and peer, no data allowed, and
+    /// USDT under the wrapper. `token` or `wrapper` is 0 when the run did not deploy it.
     function verify(Inputs memory i, address token, address wrapper) internal view {
         checkSafe(i);
+        require((token != address(0)) == i.deployToken, "DEPLOY_TOKEN and the token address disagree");
         require((wrapper != address(0)) == i.deployWrapper, "DEPLOY_WRAPPER and the wrapper address disagree");
-        checkToken(token, i, i.hftFee, i.hftUnit);
+        if (i.deployToken) checkToken(token, i, i.hftFee, i.hftUnit);
         if (i.deployWrapper) {
             checkToken(wrapper, i, i.whftFee, i.whftUnit);
             WHFT w = WHFT(payable(wrapper));
             require(w.underlying() == i.usdt && !w.isWeth(), "the wrapper does not lock USDT");
         }
-        console.log("verified: the Safe owns both tokens and both ProxyAdmins, relayer, fees, collector, host, peer");
+        console.log("verified: the Safe owns what this run deployed and its ProxyAdmins, relayer, fees, host, peer");
     }
 
     /// One token's checks (the same selectors on the wrapper).

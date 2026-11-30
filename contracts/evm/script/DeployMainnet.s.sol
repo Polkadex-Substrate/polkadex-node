@@ -12,9 +12,12 @@ import {MainnetChecks} from "./MainnetChecks.sol";
 /// else. Before it sends anything it checks every input (see MainnetChecks) and the Safe: threshold 3, exactly the
 /// five SAFE_OWNERS, and a nonce of at least 1. That nonce is the proof of life. Before the deployment the owners
 /// sign and execute one transaction of zero value from the Safe to itself, which shows the Safe works with these
-/// owners. It is the one Safe signing round. The deployment itself needs no Safe signature. Then, in order:
-///   1. the token implementation and its proxy, and the wrapper's if DEPLOY_WRAPPER is true, each proxy with its own
-///      ProxyAdmin and initialized in its constructor, all owned by the deployer.
+/// owners. It is the one Safe signing round. The deployment itself needs no Safe signature. The launch runs twice
+/// against the same Safe: phase 1 the USDT wrapper alone (DEPLOY_TOKEN false, DEPLOY_WRAPPER true), phase 2 later
+/// the PDEX token alone (DEPLOY_TOKEN true, DEPLOY_WRAPPER false). Each run checks the Safe and its inputs, reads only
+/// the inputs of what it deploys, and hands over and checks only that. Then, in order:
+///   1. the token implementation and its proxy if DEPLOY_TOKEN is true, and the wrapper's if DEPLOY_WRAPPER is true,
+///      each proxy with its own ProxyAdmin and initialized in its constructor, all owned by the deployer.
 ///   2. configure (host and dispatcher, and USDT for the wrapper), addChain (the Polkadex peer), setFee,
 ///      setFeeCollector and setRelayer, as the deployer.
 ///   3. transferOwnership to the Safe on each token and on each ProxyAdmin. Ownership is single step in both,
@@ -28,10 +31,13 @@ import {MainnetChecks} from "./MainnetChecks.sol";
 ///         --broadcast --slow --skip-simulation --gas-estimate-multiplier 130
 /// (`--interactives 1` in place of `--ledger` asks for the key in the terminal). If the run stops part way, for
 /// example before its last transferOwnership, send the same command again from the same directory with --resume
-/// added: forge sends only what is left and deploys nothing twice. Then run VerifyMainnet with TOKEN and WRAPPER.
-/// Nothing goes ahead on Polkadex until it passes.
-/// Env, all required (USDT, WHFT_FEE and WHFT_UNIT only with the wrapper), every address EIP-55 checksummed:
-///   SAFE              the 3 of 5 Safe that will own both tokens and both ProxyAdmins
+/// added: forge sends only what is left and deploys nothing twice. Then run VerifyMainnet with the same flags, and
+/// TOKEN, WRAPPER or both. Nothing goes ahead on Polkadex until it passes.
+/// Env, all required (the HFT_ inputs only with the token, USDT and the WHFT_ inputs only with the wrapper), every
+/// address EIP-55 checksummed:
+///   DEPLOY_TOKEN      true to deploy the PDEX token (phase 2)
+///   DEPLOY_WRAPPER    true to deploy the USDT wrapper (phase 1). At least one of the two must be true.
+///   SAFE              the 3 of 5 Safe that will own what is deployed and its ProxyAdmins
 ///   SAFE_OWNERS       its five owners, comma separated without spaces
 ///   RELAYER           the relayer allowed to deliver requests and submit timeouts
 ///   FEE_COLLECTOR     the account the bridge fees go to
@@ -40,7 +46,6 @@ import {MainnetChecks} from "./MainnetChecks.sol";
 ///   POLKADEX_PEER     the module id of the pallet on Polkadex, pall_hft as 0x70616c6c5f686674
 ///   HFT_NAME, HFT_SYMBOL  the token's name and symbol
 ///   HFT_FEE, HFT_UNIT     the token's fee for sends to Polkadex and its amount unit, 1e6 (18 decimals here, 12 there)
-///   DEPLOY_WRAPPER    true to deploy the USDT wrapper too
 ///   USDT              the ERC-20 the wrapper locks
 ///   WHFT_FEE, WHFT_UNIT   the wrapper's fee for sends to Polkadex, in USDT, and its amount unit, 1 for USDT
 contract DeployMainnet is MainnetChecks {
@@ -50,26 +55,30 @@ contract DeployMainnet is MainnetChecks {
         vm.startBroadcast();
         (, address deployer,) = vm.readCallers();
         // 1. implementations and proxies, owned by the deployer until step 3
-        token = proxy(address(new HFT()), deployer, abi.encodeCall(HFT.initialize, (i.name, i.symbol, deployer)));
+        if (i.deployToken) {
+            token = proxy(address(new HFT()), deployer, abi.encodeCall(HFT.initialize, (i.name, i.symbol, deployer)));
+        }
         if (i.deployWrapper) {
             wrapper = proxy(address(new WHFT()), deployer, abi.encodeCall(WHFT.initialize, (deployer)));
         }
         // 2. host, peer, fee, collector and relayer
-        HFT(token).configure(HFT.ConfigOptions({host: i.host, dispatcher: i.dispatcher}));
-        settle(token, i, i.hftFee, i.hftUnit);
+        if (i.deployToken) {
+            HFT(token).configure(HFT.ConfigOptions({host: i.host, dispatcher: i.dispatcher}));
+            settle(token, i, i.hftFee, i.hftUnit);
+        }
         if (i.deployWrapper) {
             WHFT.WrappedConfigOptions memory options =
                 WHFT.WrappedConfigOptions({host: i.host, dispatcher: i.dispatcher, underlying: i.usdt, isWeth: false});
             WHFT(payable(wrapper)).configure(options);
             settle(wrapper, i, i.whftFee, i.whftUnit);
         }
-        // 3. the Safe takes each token and its ProxyAdmin
-        handOver(token, i.safe);
+        // 3. the Safe takes each deployed token and its ProxyAdmin
+        if (i.deployToken) handOver(token, i.safe);
         if (i.deployWrapper) handOver(wrapper, i.safe);
         vm.stopBroadcast();
         // 4. checks
         verify(i, token, wrapper);
-        console.log("token", token, "ProxyAdmin", address(admin(token)));
+        if (i.deployToken) console.log("token", token, "ProxyAdmin", address(admin(token)));
         if (i.deployWrapper) console.log("wrapper", wrapper, "ProxyAdmin", address(admin(wrapper)));
     }
 

@@ -35,10 +35,12 @@ contract MockSafe {
     }
 }
 
-/// DeployMainnet on a fork of Ethereum mainnet, against Hyperbridge's published IsmpHost and CallDispatcher and USDT:
-/// it refuses a Safe that is not 3 of 5 with the expected owners and a proof of life, and inputs it cannot trust,
-/// then deploys with the right Safe, and VerifyMainnet passes, until a ProxyAdmin is left outside the Safe.
-/// Skipped unless MAINNET_RPC_URL is set. One test only, as the scripts read the process environment.
+/// DeployMainnet on a fork of Ethereum mainnet, against Hyperbridge's published IsmpHost and CallDispatcher and USDT,
+/// run as the launch runs it: phase 1 the wrapper alone, phase 2 the token alone against the same Safe, each followed
+/// by VerifyMainnet. Each run refuses a Safe that is not 3 of 5 with the expected owners and a proof of life and
+/// inputs it cannot trust, reads only its own inputs, and both flags false are refused. VerifyMainnet fails once a
+/// ProxyAdmin is left outside the Safe. Skipped unless MAINNET_RPC_URL is set. One test only, as the scripts read the
+/// process environment.
 contract DeployMainnetTest is Test {
     address internal constant ISMP_HOST = 0x620128E2B19193d6Bd244a3AC8D3bBa0541B19c3;
     address internal constant CALL_DISPATCHER = 0xE2C7e576E26E0bE7aC97c6fE925bcDAbD87c4bEd;
@@ -51,25 +53,32 @@ contract DeployMainnetTest is Test {
         if (forked) vm.createSelectFork(rpc);
     }
 
-    function test_Fork_DeployChecksSafeAndInputsThenVerifies() public {
+    function test_Fork_DeployPhasesCheckSafeAndInputsThenVerify() public {
         vm.skip(!forked);
         address singleton = address(new MockSingleton());
         address[] memory owners = new address[](5);
+        address[] memory others = new address[](5);
         for (uint256 k = 0; k < owners.length; k++) {
             owners[k] = makeAddr(string.concat("owner ", vm.toString(k)));
-        }
-        address[] memory others = new address[](5);
-        for (uint256 k = 0; k < others.length; k++) {
             others[k] = k == 4 ? makeAddr("someone else") : owners[k];
         }
         setInputs(owners);
         DeployMainnet deployment = new DeployMainnet();
+        VerifyMainnet verifier = new VerifyMainnet();
+        MockSafe safe = new MockSafe(singleton, owners, 3, 1);
 
+        // both flags false: refused by the deployment and by VerifyMainnet
+        flags(false, false);
+        refused(deployment, safe, "set DEPLOY_TOKEN, DEPLOY_WRAPPER or both to true");
+        vm.expectRevert(bytes("set DEPLOY_TOKEN, DEPLOY_WRAPPER or both to true"));
+        verifier.run();
+
+        // phase 1, the wrapper alone: the Safe and the inputs are checked, the token's inputs are not read
+        flags(false, true);
         refused(deployment, new MockSafe(singleton, owners, 2, 1), "the Safe's threshold is not 3");
         refused(deployment, new MockSafe(singleton, others, 3, 1), "a Safe owner is not in SAFE_OWNERS");
         refused(deployment, new MockSafe(singleton, owners, 3, 0), "the Safe has not executed its proof of life yet");
         refused(deployment, new MockSafe(address(0), owners, 3, 1), "SAFE is not a Safe proxy");
-        MockSafe safe = new MockSafe(singleton, owners, 3, 1);
         refusedInput(
             deployment, safe, "RELAYER", vm.toLowercase(vm.toString(makeAddr("relayer"))), "RELAYER is not checksummed"
         );
@@ -77,20 +86,29 @@ contract DeployMainnetTest is Test {
             deployment, safe, "FEE_COLLECTOR", vm.toString(singleton), "RELAYER or FEE_COLLECTOR is the Safe singleton"
         );
         refusedInput(deployment, safe, "POLKADEX_PEER", "0x70616c6c5f686675", "POLKADEX_PEER is not pall_hft");
-        refusedInput(deployment, safe, "HFT_UNIT", "1", "HFT_UNIT is not 1e6");
         refusedInput(deployment, safe, "WHFT_UNIT", "1000000", "WHFT_UNIT does not match USDT's decimals");
-
+        unused(["HFT_NAME", "HFT_SYMBOL", "HFT_FEE", "HFT_UNIT"]);
         (address token, address wrapper) = deployment.run();
-        vm.setEnv("TOKEN", vm.toString(token));
+        assertEq(token, address(0));
         vm.setEnv("WRAPPER", vm.toString(wrapper));
-        VerifyMainnet verifier = new VerifyMainnet();
+        verifier.run();
+
+        // phase 2 later, the token alone, against the same Safe with its proof of life already done
+        setInputs(owners);
+        flags(true, false);
+        refused(deployment, new MockSafe(singleton, owners, 3, 0), "the Safe has not executed its proof of life yet");
+        refusedInput(deployment, safe, "HFT_UNIT", "1", "HFT_UNIT is not 1e6");
+        unused(["USDT", "WHFT_FEE", "WHFT_UNIT", "WRAPPER"]);
+        (token, wrapper) = deployment.run();
+        assertEq(wrapper, address(0));
+        vm.setEnv("TOKEN", vm.toString(token));
         verifier.run();
 
         // a run that stopped before its last transferOwnership leaves a ProxyAdmin outside the Safe
-        ProxyAdmin wrapperAdmin = ProxyAdmin(address(uint160(uint256(vm.load(wrapper, ERC1967Utils.ADMIN_SLOT)))));
+        ProxyAdmin tokenAdmin = ProxyAdmin(address(uint160(uint256(vm.load(token, ERC1967Utils.ADMIN_SLOT)))));
         address elsewhere = makeAddr("deployer");
         vm.prank(address(safe));
-        wrapperAdmin.transferOwnership(elsewhere);
+        tokenAdmin.transferOwnership(elsewhere);
         vm.expectRevert(bytes("the Safe does not own a ProxyAdmin"));
         verifier.run();
     }
@@ -116,7 +134,19 @@ contract DeployMainnetTest is Test {
         vm.setEnv(name, kept);
     }
 
-    /// The deployment's environment, with synthetic owners, relayer, collector and fees.
+    function flags(bool token, bool wrapper) internal {
+        vm.setEnv("DEPLOY_TOKEN", token ? "true" : "false");
+        vm.setEnv("DEPLOY_WRAPPER", wrapper ? "true" : "false");
+    }
+
+    /// Inputs this run must not read: reading one would revert.
+    function unused(string[4] memory names) internal {
+        for (uint256 k = 0; k < names.length; k++) {
+            vm.setEnv(names[k], "unused");
+        }
+    }
+
+    /// The deployment's environment apart from the two flags, with synthetic owners, relayer, collector and fees.
     function setInputs(address[] memory owners) internal {
         string memory list = vm.toString(owners[0]);
         for (uint256 k = 1; k < owners.length; k++) {
@@ -132,7 +162,6 @@ contract DeployMainnetTest is Test {
         vm.setEnv("HFT_SYMBOL", "PDEX");
         vm.setEnv("HFT_FEE", "6000000000000000000");
         vm.setEnv("HFT_UNIT", "1000000");
-        vm.setEnv("DEPLOY_WRAPPER", "true");
         vm.setEnv("USDT", vm.toString(USDT));
         vm.setEnv("WHFT_FEE", "1000000");
         vm.setEnv("WHFT_UNIT", "1");
