@@ -8,10 +8,18 @@ import {ERC1967Utils} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Utils.s
 import {StateMachine} from "@hyperbridge/core/libraries/StateMachine.sol";
 import {PolkadexHyperFungibleToken} from "../src/PolkadexHyperFungibleToken.sol";
 import {DeployMainnet} from "../script/DeployMainnet.s.sol";
+import {MainnetChecks} from "../script/MainnetChecks.sol";
 import {VerifyMainnet} from "../script/VerifyMainnet.s.sol";
 
 /// Code for a mock Safe's singleton to point at.
 contract MockSingleton {}
+
+/// Reads and checks the deployment's inputs only, so an input can be shown to pass without deploying anything.
+contract InputsCheck is MainnetChecks {
+    function run() external view {
+        inputs();
+    }
+}
 
 /// A stand in for the council Safe: like a Safe proxy it keeps its singleton in its first slot, then its owners,
 /// threshold and nonce.
@@ -40,10 +48,11 @@ contract MockSafe {
 /// DeployMainnet on a fork of Ethereum mainnet, against Hyperbridge's published IsmpHost and CallDispatcher and USDT,
 /// run as the launch runs it: phase 1 the wrapper alone, phase 2 the token alone against the same Safe, each followed
 /// by VerifyMainnet. Each run refuses a Safe that is not 3 of 5 with the expected owners and a proof of life and
-/// inputs it cannot trust, a missing, zero or uneven minimum send among them, reads only its own inputs, and both
-/// flags false are refused. VerifyMainnet fails on another minimum and once a ProxyAdmin is left outside the Safe.
-/// Skipped unless MAINNET_RPC_URL is set, and expects MIN_SEND_TOKEN and MIN_SEND_WRAPPER unset in the environment.
-/// One test only, as the scripts read the process environment.
+/// inputs it cannot trust, among them a minimum send that is missing, zero, uneven, below the minimum on Polkadex or
+/// over 100 times it, and reads only its own inputs. Both flags false, or both true, are refused. VerifyMainnet fails
+/// on another minimum and once a ProxyAdmin is left outside the Safe. Skipped unless MAINNET_RPC_URL is set, and
+/// expects MIN_SEND_TOKEN and MIN_SEND_WRAPPER unset in the environment. One test only, as the scripts read the
+/// process environment.
 contract DeployMainnetTest is Test {
     address internal constant ISMP_HOST = 0x620128E2B19193d6Bd244a3AC8D3bBa0541B19c3;
     address internal constant CALL_DISPATCHER = 0xE2C7e576E26E0bE7aC97c6fE925bcDAbD87c4bEd;
@@ -68,12 +77,18 @@ contract DeployMainnetTest is Test {
         setInputs(owners);
         DeployMainnet deployment = new DeployMainnet();
         VerifyMainnet verifier = new VerifyMainnet();
+        InputsCheck check = new InputsCheck();
         MockSafe safe = new MockSafe(singleton, owners, 3, 1);
 
-        // both flags false: refused by the deployment and by VerifyMainnet
+        // both flags false, or both true: refused by the deployment and by VerifyMainnet
+        string memory oneFlag = "set exactly one of DEPLOY_TOKEN and DEPLOY_WRAPPER to true";
         flags(false, false);
-        refused(deployment, safe, "set DEPLOY_TOKEN, DEPLOY_WRAPPER or both to true");
-        vm.expectRevert(bytes("set DEPLOY_TOKEN, DEPLOY_WRAPPER or both to true"));
+        refused(deployment, safe, oneFlag);
+        vm.expectRevert(bytes(oneFlag));
+        verifier.run();
+        flags(true, true);
+        refused(deployment, safe, oneFlag);
+        vm.expectRevert(bytes(oneFlag));
         verifier.run();
 
         // phase 1, the wrapper alone: the Safe and the inputs are checked, the token's inputs are not read
@@ -83,6 +98,12 @@ contract DeployMainnetTest is Test {
         verifier.run();
         vm.setEnv("MIN_SEND_WRAPPER", "10000"); // 0.01 USDT
         refusedInput(deployment, safe, "MIN_SEND_WRAPPER", "0", "MIN_SEND_WRAPPER is missing or zero");
+        refusedInput(deployment, safe, "MIN_SEND_WRAPPER", "1", "MIN_SEND_WRAPPER is below the minimum on Polkadex");
+        refusedInput(deployment, safe, "MIN_SEND_WRAPPER", "9999", "MIN_SEND_WRAPPER is below the minimum on Polkadex");
+        string memory wrapperOver = "MIN_SEND_WRAPPER is over 100 times the minimum on Polkadex";
+        refusedInput(deployment, safe, "MIN_SEND_WRAPPER", "1000001", wrapperOver);
+        passes(check, "MIN_SEND_WRAPPER", "1000000"); // 100 times the minimum, the upper bound
+        passes(check, "MIN_SEND_WRAPPER", "10000"); // the minimum itself, the lower bound
         refused(deployment, new MockSafe(singleton, owners, 2, 1), "the Safe's threshold is not 3");
         refused(deployment, new MockSafe(singleton, others, 3, 1), "a Safe owner is not in SAFE_OWNERS");
         refused(deployment, new MockSafe(singleton, owners, 3, 0), "the Safe has not executed its proof of life yet");
@@ -116,6 +137,13 @@ contract DeployMainnetTest is Test {
         refusedInput(
             deployment, safe, "MIN_SEND_TOKEN", "1000000000000000001", "MIN_SEND_TOKEN is not a multiple of the unit"
         );
+        string memory below = "MIN_SEND_TOKEN is below the minimum on Polkadex";
+        refusedInput(deployment, safe, "MIN_SEND_TOKEN", "1000000000000", below); // 1 PDEX in 12 decimals, a slip
+        refusedInput(deployment, safe, "MIN_SEND_TOKEN", "999999999999000000", below); // 1 PDEX less one unit
+        string memory over = "MIN_SEND_TOKEN is over 100 times the minimum on Polkadex";
+        refusedInput(deployment, safe, "MIN_SEND_TOKEN", "100000000000001000000", over); // 100 PDEX and one unit
+        passes(check, "MIN_SEND_TOKEN", "100000000000000000000"); // 100 PDEX, the upper bound
+        passes(check, "MIN_SEND_TOKEN", "1000000000000000000"); // 1 PDEX, the lower bound
         unused(["USDT", "WHFT_FEE", "WHFT_UNIT", "WRAPPER", "MIN_SEND_WRAPPER"]);
         (token, wrapper) = deployment.run();
         assertEq(wrapper, address(0));
@@ -130,6 +158,12 @@ contract DeployMainnetTest is Test {
         tokenAdmin.transferOwnership(elsewhere);
         vm.expectRevert(bytes("the Safe does not own a ProxyAdmin"));
         verifier.run();
+    }
+
+    /// `value` for the input `name` passes every input check, and stays set.
+    function passes(InputsCheck check, string memory name, string memory value) internal {
+        vm.setEnv(name, value);
+        check.run();
     }
 
     /// The deployment refuses `safe` with `reason`, before it sends anything.

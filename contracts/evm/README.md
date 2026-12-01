@@ -67,8 +67,9 @@ contracts import, unmodified, with their Apache-2.0 licences: hyperbridge `sdk/p
 ## Staging script
 
 `script/StageFees.s.sol` upgrades an existing token proxy and wrapper proxy to these contracts through their
-ProxyAdmins, allows the relayer on each right after its upgrade, sets the fee for sends to Polkadex, the fee
-collector and the `data` cap, and checks that the upstream state, the supply and the locked funds are unchanged.
+ProxyAdmins, allows the relayer on each right after its upgrade, sets the fee and the minimum send for sends to
+Polkadex, the fee collector and the `data` cap, and checks that the upstream state, the supply and the locked funds
+are unchanged.
 Run it as the ProxyAdmin owner. Without `--broadcast` it only simulates:
 
 ```sh
@@ -86,6 +87,8 @@ HFT_PROXY=<token proxy> WHFT_PROXY=<wrapper proxy> RELAYER=<relayer> \
 | `WHFT_FEE` | fee per send to Polkadex, in the wrapped token's units | `1e6` |
 | `HFT_UNIT` | the token's amount unit to Polkadex | `1e6` (18 decimals to 12) |
 | `WHFT_UNIT` | the wrapped token's amount unit to Polkadex | `1` (same decimals) |
+| `MIN_SEND_TOKEN` | the smallest token send to Polkadex, in the token's units | `1e18` (1 PDEX) |
+| `MIN_SEND_WRAPPER` | the smallest wrapper send to Polkadex, in the wrapped token's units | `10000` (0.01 USDT) |
 | `MAX_DATA_LENGTH` | the longest `data` a send may carry, in bytes | `0` |
 
 ## Mainnet deploy script
@@ -97,14 +100,15 @@ HFT_PROXY=<token proxy> WHFT_PROXY=<wrapper proxy> RELAYER=<relayer> \
 the environment, listed at the top of the script, and `script/MainnetChecks.sol` checks them all before anything
 is sent: addresses EIP-55 checksummed and not zero, the relayer and the collector not the Safe singleton, the host
 Ethereum mainnet's (`EVM-1`), the peer `pall_hft`, the units 1e6 for the token and 1 for USDT, and each minimum
-send not zero and a multiple of its unit. Polkadex's state machine id comes from `StateMachine`, not from the
-environment.
+send a multiple of its unit, from the minimum on Polkadex (1 PDEX, 0.01 USDT) to 100 times it, as an extra zero
+would need the Safe to fix. Polkadex's state machine id comes from `StateMachine`, not from the environment.
 
 The launch has two phases, one run each, against the same Safe. Phase 1 deploys the USDT wrapper alone, with
 `DEPLOY_TOKEN=false DEPLOY_WRAPPER=true` and `MIN_SEND_WRAPPER=10000` (0.01 USDT, its minimum balance on
 Polkadex). Phase 2 deploys the PDEX token later, with `DEPLOY_TOKEN=true DEPLOY_WRAPPER=false` and
-`MIN_SEND_TOKEN=1000000000000000000` (1 PDEX, its existential deposit). Both flags are required and at least one
-must be true. Each run checks the Safe and its inputs, reads only the inputs of what it deploys (the `HFT_` ones
+`MIN_SEND_TOKEN=1000000000000000000` (1 PDEX, its existential deposit). Both flags are required and exactly one
+must be true, so a flag left over from the other phase cannot deploy a second live copy. Each run checks the Safe
+and its inputs, reads only the inputs of what it deploys (the `HFT_` ones
 and `MIN_SEND_TOKEN` for the token, `USDT`, the `WHFT_` ones and `MIN_SEND_WRAPPER` for the wrapper), sets the
 minimum before the handover, and hands over and checks only what it deployed. VerifyMainnet takes the same flags.
 
@@ -128,8 +132,9 @@ Safe, or the Safe singleton, would otherwise take the owners for good.
    at the estimate times 1.3.
 3. Gate: `script/VerifyMainnet.s.sol` reads everything back from the chain, read only, with the same environment.
    It checks the Safe again, that the Safe owns what the run deployed and its ProxyAdmins, and the relayer, fees,
-   units, minimum send, collector, host, dispatcher, peer and data cap. Nothing goes ahead on Polkadex until it
-   passes. Phase 1 passes `WRAPPER`, phase 2 `TOKEN`:
+   units, minimum send, collector, host, dispatcher, peer and data cap, and lists every address it checked and
+   every part it skipped. Nothing goes ahead on Polkadex until it passes. Phase 1 passes `WRAPPER`, phase 2
+   `TOKEN`:
 
    ```sh
    WRAPPER=<wrapper> forge script script/VerifyMainnet.s.sol --rpc-url <ethereum rpc>
@@ -149,9 +154,10 @@ FORK_RPC_URL=<rpc> FORK_RELAYER=<allowed relayer> HFT_PROXY=<token proxy> WHFT_P
 ```
 
 `test/DeployMainnet.t.sol` runs DeployMainnet on a fork of Ethereum mainnet with a mock Safe, as the launch does:
-phase 1 the wrapper alone, then phase 2 the token alone against the same Safe, each followed by VerifyMainnet, and
-both flags false refused. Each run refuses a Safe with the wrong threshold, owners or nonce and inputs it cannot
-trust, a missing, zero or uneven minimum send among them, and reads only its own inputs. VerifyMainnet fails on
+phase 1 the wrapper alone, then phase 2 the token alone against the same Safe, each followed by VerifyMainnet, with
+both flags false and both true refused. Each run refuses a Safe with the wrong threshold, owners or nonce and
+inputs it cannot trust, among them a minimum send that is missing, zero, uneven, below the minimum on Polkadex or
+over 100 times it, while both bounds pass, and reads only its own inputs. VerifyMainnet fails on
 another minimum and once a ProxyAdmin is left outside the Safe. It is skipped unless `MAINNET_RPC_URL` is set,
 and expects `MIN_SEND_TOKEN` and `MIN_SEND_WRAPPER` unset in the environment:
 

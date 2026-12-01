@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity ^0.8.17;
 
-import {console} from "forge-std/Script.sol";
 import {TransparentUpgradeableProxy} from "@openzeppelin/contracts/proxy/transparent/TransparentUpgradeableProxy.sol";
 import {PolkadexHyperFungibleToken as HFT} from "../src/PolkadexHyperFungibleToken.sol";
 import {PolkadexWrappedHyperFungibleToken as WHFT} from "../src/PolkadexWrappedHyperFungibleToken.sol";
@@ -14,8 +13,9 @@ import {MainnetChecks} from "./MainnetChecks.sol";
 /// sign and execute one transaction of zero value from the Safe to itself, which shows the Safe works with these
 /// owners. It is the one Safe signing round. The deployment itself needs no Safe signature. The launch runs twice
 /// against the same Safe: phase 1 the USDT wrapper alone (DEPLOY_TOKEN false, DEPLOY_WRAPPER true), phase 2 later
-/// the PDEX token alone (DEPLOY_TOKEN true, DEPLOY_WRAPPER false). Each run checks the Safe and its inputs, reads only
-/// the inputs of what it deploys, and hands over and checks only that. Then, in order:
+/// the PDEX token alone (DEPLOY_TOKEN true, DEPLOY_WRAPPER false). Exactly one flag is true, so a flag left over from
+/// the other phase cannot deploy a second live copy. Each run checks the Safe and its inputs, reads only the inputs of
+/// what it deploys, and hands over and checks only that. Then, in order:
 ///   1. the token implementation and its proxy if DEPLOY_TOKEN is true, and the wrapper's if DEPLOY_WRAPPER is true,
 ///      each proxy with its own ProxyAdmin and initialized in its constructor, all owned by the deployer.
 ///   2. configure (host and dispatcher, and USDT for the wrapper), addChain (the Polkadex peer), setFee,
@@ -36,7 +36,7 @@ import {MainnetChecks} from "./MainnetChecks.sol";
 /// Env, all required (the HFT_ inputs and MIN_SEND_TOKEN only with the token, USDT, the WHFT_ inputs and
 /// MIN_SEND_WRAPPER only with the wrapper), every address EIP-55 checksummed:
 ///   DEPLOY_TOKEN      true to deploy the PDEX token (phase 2)
-///   DEPLOY_WRAPPER    true to deploy the USDT wrapper (phase 1). At least one of the two must be true.
+///   DEPLOY_WRAPPER    true to deploy the USDT wrapper (phase 1). Exactly one of the two must be true.
 ///   SAFE              the 3 of 5 Safe that will own what is deployed and its ProxyAdmins
 ///   SAFE_OWNERS       its five owners, comma separated without spaces
 ///   RELAYER           the relayer allowed to deliver requests and submit timeouts
@@ -46,12 +46,12 @@ import {MainnetChecks} from "./MainnetChecks.sol";
 ///   POLKADEX_PEER     the module id of the pallet on Polkadex, pall_hft as 0x70616c6c5f686674
 ///   HFT_NAME, HFT_SYMBOL  the token's name and symbol
 ///   HFT_FEE, HFT_UNIT     the token's fee for sends to Polkadex and its amount unit, 1e6 (18 decimals here, 12 there)
-///   MIN_SEND_TOKEN    the smallest token send to Polkadex, in its own units, not zero and a multiple of HFT_UNIT:
-///                     1 PDEX, PDEX's existential deposit there, is 1000000000000000000
+///   MIN_SEND_TOKEN    the smallest token send to Polkadex, in its own units, a multiple of HFT_UNIT from 1 PDEX,
+///                     PDEX's existential deposit there, to 100 PDEX: 1 PDEX is 1000000000000000000
 ///   USDT              the ERC-20 the wrapper locks
 ///   WHFT_FEE, WHFT_UNIT   the wrapper's fee for sends to Polkadex, in USDT, and its amount unit, 1 for USDT
-///   MIN_SEND_WRAPPER  the smallest wrapper send to Polkadex, in USDT units, not zero and a multiple of WHFT_UNIT:
-///                     0.01 USDT, its minimum balance there, is 10000
+///   MIN_SEND_WRAPPER  the smallest wrapper send to Polkadex, in USDT units, a multiple of WHFT_UNIT from 0.01 USDT,
+///                     its minimum balance there, to 1 USDT: 0.01 USDT is 10000
 contract DeployMainnet is MainnetChecks {
     function run() external returns (address token, address wrapper) {
         Inputs memory i = inputs();
@@ -80,10 +80,8 @@ contract DeployMainnet is MainnetChecks {
         if (i.deployToken) handOver(token, i.safe);
         if (i.deployWrapper) handOver(wrapper, i.safe);
         vm.stopBroadcast();
-        // 4. checks
+        // 4. checks, which list every address checked
         verify(i, token, wrapper);
-        if (i.deployToken) console.log("token", token, "ProxyAdmin", address(admin(token)));
-        if (i.deployWrapper) console.log("wrapper", wrapper, "ProxyAdmin", address(admin(wrapper)));
     }
 
     /// A proxy of `implementation` with its own ProxyAdmin owned by `owner`, initialized in the same transaction.
