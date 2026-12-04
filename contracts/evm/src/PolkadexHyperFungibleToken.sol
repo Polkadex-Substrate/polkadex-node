@@ -1,6 +1,7 @@
 // Copyright (C) Polytope Labs Ltd.
 // SPDX-License-Identifier: Apache-2.0
-// Modified by The Polkadex Authors in 2026: paid sends, size caps and an owner-set host (see BridgeFees).
+// Modified by The Polkadex Authors in 2026: paid sends, size caps, minimum sends, an owner-set host, a relayer
+// allowlist.
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -35,8 +36,10 @@ import {BridgeFees} from "./BridgeFees.sol";
  * @author Polytope Labs; modified by The Polkadex Authors
  * @notice Polytope's HyperFungibleTokenUpgradeable with paid sends: each send pays the owner-set fee for its
  * destination, in this token, to the fee collector before the burn, and reverts while either is unset. `to` is
- * capped at 32 bytes and `data` at an owner-set length, and the owner can move the token to another host. The
- * storage is the upstream layout with the new state after it, so an upstream proxy can upgrade to this contract.
+ * capped at 32 bytes and `data` at an owner-set length, and the owner can move the token to another host. Deliveries
+ * and timeouts are taken only from relayers the owner allows, a send below the owner-set minimum for its
+ * destination reverts, and ownership cannot be renounced. The storage is the upstream layout with the new state
+ * after it, so an upstream proxy can upgrade to this contract.
  *
  * Upgradeable cross-chain fungible token that is its own bridge application. Each token deployment
  * is its own bridge application — no shared custody pool. Burns tokens on the source
@@ -120,6 +123,15 @@ contract PolkadexHyperFungibleToken is
      */
     error UnauthorizedSource();
 
+    /// @notice Polkadex: thrown when a delivery or a timeout comes from a relayer the owner has not allowed
+    error UnauthorizedRelayer(address relayer);
+
+    /// @notice Polkadex: thrown by renounceOwnership, which is disabled so the owner cannot be lost by mistake
+    error RenounceDisabled();
+
+    /// @notice Polkadex: thrown when a send is below the minimum for its destination
+    error BelowMinimum(uint256 amount, uint256 minimum);
+
     /// @notice Address of the ISMP host contract on this chain
     address internal _host;
 
@@ -134,6 +146,12 @@ contract PolkadexHyperFungibleToken is
 
     /// @notice Polkadex: fees, fee collector and `data` cap, after the upstream storage
     BridgeFees.Config internal _bridgeFees;
+
+    /// @notice Polkadex: the relayers allowed to deliver requests and submit timeouts, after the fee state
+    mapping(address => bool) private _relayers;
+
+    /// @notice Polkadex: the smallest amount a send to each destination may carry, after the allowlist (0 for none)
+    mapping(bytes => uint256) private _minAmounts;
 
     /**
      * @notice Emitted when tokens are burned and a cross-chain transfer is dispatched
@@ -163,6 +181,18 @@ contract PolkadexHyperFungibleToken is
 
     /// @notice Polkadex: the owner moved the token to another host
     event HostSet(address host);
+
+    /// @notice Polkadex: the owner allowed a relayer, or removed it
+    event RelayerSet(address indexed relayer, bool allowed);
+
+    /// @notice Polkadex: the owner set the minimum send to a destination
+    event MinAmountSet(bytes dest, uint256 amount);
+
+    /// @notice Polkadex: a delivery or a timeout passes only when the relayer that submitted it is allowed
+    modifier onlyRelayer(address relayer) {
+        if (!_relayers[relayer]) revert UnauthorizedRelayer(relayer);
+        _;
+    }
 
     /// @custom:oz-upgrades-unsafe-allow constructor
     constructor() {
@@ -238,6 +268,34 @@ contract PolkadexHyperFungibleToken is
         if (newHost == address(0)) revert BridgeFees.ZeroAddress();
         _host = newHost;
         emit HostSet(newHost);
+    }
+
+    /// @notice Polkadex: allows a relayer for deliveries and timeouts, or removes it. The list starts empty.
+    function setRelayer(address relayer, bool allowed) external onlyOwner {
+        if (relayer == address(0)) revert BridgeFees.ZeroAddress();
+        _relayers[relayer] = allowed;
+        emit RelayerSet(relayer, allowed);
+    }
+
+    /// @notice Polkadex: whether the owner allows `relayer` to deliver requests and submit timeouts
+    function isRelayer(address relayer) external view returns (bool) {
+        return _relayers[relayer];
+    }
+
+    /// @notice Polkadex: sets the smallest amount a send to `dest` may carry, so it can always arrive (0 for none)
+    function setMinAmount(bytes calldata dest, uint256 amount) external onlyOwner {
+        _minAmounts[dest] = amount;
+        emit MinAmountSet(dest, amount);
+    }
+
+    /// @notice Polkadex: the smallest amount a send to `dest` may carry, 0 when there is none
+    function minAmountOf(bytes calldata dest) external view returns (uint256) {
+        return _minAmounts[dest];
+    }
+
+    /// @notice Polkadex: always reverts, so the owner cannot be lost by mistake
+    function renounceOwnership() public pure override {
+        revert RenounceDisabled();
     }
 
     /// @notice Polkadex: sets the fee for sends to `dest`, in this token (zero makes them free), and the unit amounts
@@ -350,6 +408,9 @@ contract PolkadexHyperFungibleToken is
      * @param params The send parameters including destination, recipient, amount, and optional calldata
      */
     function send(SendParams calldata params) external payable whenNotPaused {
+        // Polkadex: the minimum for the destination, on the amount delivered, before anything moves
+        uint256 minimum = _minAmounts[params.dest];
+        if (params.amount < minimum) revert BelowMinimum(params.amount, minimum);
         // Polkadex: size caps, then the bridge fee, before the burn
         _bridgeFees.checkSize(params.to, params.data);
         (address collector, uint256 fee) = _bridgeFees.charge(params.dest, params.amount);
@@ -384,7 +445,13 @@ contract PolkadexHyperFungibleToken is
      * recipient. If calldata is present, executes it via the CallDispatcher.
      * @param incoming The incoming POST request containing the token transfer message
      */
-    function onAccept(IncomingPostRequest calldata incoming) external override onlyHost whenNotPaused {
+    function onAccept(IncomingPostRequest calldata incoming)
+        external
+        override
+        onlyHost
+        whenNotPaused
+        onlyRelayer(incoming.relayer)
+    {
         PostRequest calldata request = incoming.request;
 
         bytes memory expectedSource = _supportedChains[request.source];
@@ -408,7 +475,13 @@ contract PolkadexHyperFungibleToken is
      * Re-mints the burned tokens back to the original sender as a refund.
      * @param incoming The timed-out POST request and the relayer that submitted the timeout proof
      */
-    function onPostRequestTimeout(PostRequestTimeout memory incoming) external override onlyHost whenNotPaused {
+    function onPostRequestTimeout(PostRequestTimeout memory incoming)
+        external
+        override
+        onlyHost
+        whenNotPaused
+        onlyRelayer(incoming.relayer)
+    {
         Message memory message = abi.decode(incoming.request.body, (Message));
         address refundee = _toAddr(message.from);
         _mint(refundee, message.amount);

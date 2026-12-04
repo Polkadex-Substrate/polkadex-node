@@ -66,9 +66,15 @@ interface IPaidSends {
     function addChain(bytes calldata chainId, bytes calldata moduleId) external;
     function onAccept(IncomingPostRequest calldata incoming) external;
     function onPostRequestTimeout(PostRequestTimeout calldata incoming) external;
+    function setRelayer(address relayer, bool allowed) external;
+    function isRelayer(address relayer) external view returns (bool);
+    function renounceOwnership() external;
+    function owner() external view returns (address);
+    function setMinAmount(bytes calldata dest, uint256 amount) external;
+    function minAmountOf(bytes calldata dest) external view returns (uint256);
 }
 
-/// The fee, size, setter, host and refund cases, run against each contract behind a proxy.
+/// The fee, size, minimum, setter, host, relayer and refund cases, run against each contract behind a proxy.
 abstract contract PaidSendsTest is Test {
     event HostSet(address newHost);
 
@@ -78,6 +84,7 @@ abstract contract PaidSendsTest is Test {
     address internal owner = makeAddr("owner");
     address internal user = makeAddr("user");
     address internal collector = makeAddr("collector");
+    address internal relayer = makeAddr("relayer");
     MockFeeToken internal feeToken = new MockFeeToken();
     MockHost internal host = new MockHost(address(feeToken));
     IPaidSends internal token;
@@ -105,8 +112,10 @@ abstract contract PaidSendsTest is Test {
 
     function setUp() public {
         token = deploy();
-        vm.prank(owner);
+        vm.startPrank(owner);
         token.addChain(polkadex, pallet);
+        token.setRelayer(relayer, true);
+        vm.stopPrank();
     }
 
     function params(uint256 amount) internal view returns (HFT.SendParams memory) {
@@ -134,7 +143,21 @@ abstract contract PaidSendsTest is Test {
             timeoutTimestamp: 0,
             body: body
         });
-        return IncomingPostRequest({request: request, relayer: address(0)});
+        return IncomingPostRequest({request: request, relayer: relayer});
+    }
+
+    /// The timeout of a send that carried `body`, submitted by `by`.
+    function timedOut(bytes memory body, address by) internal view returns (PostRequestTimeout memory) {
+        PostRequest memory request = PostRequest({
+            source: StateMachine.evm(block.chainid),
+            dest: polkadex,
+            nonce: 0,
+            from: abi.encodePacked(address(token)),
+            to: pallet,
+            timeoutTimestamp: 1,
+            body: body
+        });
+        return PostRequestTimeout({request: request, relayer: by});
     }
 
     function send(address from, HFT.SendParams memory p) internal {
@@ -367,19 +390,160 @@ abstract contract PaidSendsTest is Test {
         setFees();
         fund(user, 100e6 + FEE);
         send(user, params(100e6));
-        PostRequest memory request = PostRequest({
-            source: StateMachine.evm(block.chainid),
-            dest: polkadex,
-            nonce: 0,
-            from: abi.encodePacked(address(token)),
-            to: pallet,
-            timeoutTimestamp: 1,
-            body: host.lastBody()
-        });
+        PostRequestTimeout memory timeout = timedOut(host.lastBody(), relayer);
         vm.prank(address(host));
-        token.onPostRequestTimeout(PostRequestTimeout({request: request, relayer: address(0)}));
+        token.onPostRequestTimeout(timeout);
         assertEq(sent().balanceOf(user), 100e6);
         assertEq(sent().balanceOf(collector), FEE);
+    }
+
+    /// A send of 100e6 that can time out and an incoming 5e6 for `user`, both submitted by `by`.
+    function owed(address by) internal returns (IncomingPostRequest memory transfer, PostRequestTimeout memory refund) {
+        setFees();
+        fund(user, 100e6 + FEE);
+        send(user, params(100e6));
+        stock(5e6);
+        transfer = incoming(user, 5e6);
+        transfer.relayer = by;
+        refund = timedOut(host.lastBody(), by);
+    }
+
+    /// Both callbacks refuse `by` with UnauthorizedRelayer, and nothing reaches the user.
+    function assertRefused(IncomingPostRequest memory transfer, PostRequestTimeout memory refund, address by) internal {
+        bytes memory refused = abi.encodeWithSelector(HFT.UnauthorizedRelayer.selector, by);
+        vm.expectRevert(refused);
+        vm.prank(address(host));
+        token.onAccept(transfer);
+        vm.expectRevert(refused);
+        vm.prank(address(host));
+        token.onPostRequestTimeout(refund);
+        assertEq(sent().balanceOf(user), 0);
+    }
+
+    // A relayer the owner has not allowed can neither deliver nor time out a request, and nothing moves.
+    function test_RevertWhen_RelayerIsNotAllowed() public {
+        address stranger = makeAddr("stranger");
+        (IncomingPostRequest memory transfer, PostRequestTimeout memory refund) = owed(stranger);
+        uint256 held = custody();
+        assertFalse(token.isRelayer(stranger));
+        assertRefused(transfer, refund, stranger);
+        assertEq(custody(), held);
+    }
+
+    // An allowed relayer delivers requests and submits timeouts.
+    function test_AllowedRelayerDeliversAndTimesOut() public {
+        (IncomingPostRequest memory transfer, PostRequestTimeout memory refund) = owed(relayer);
+        vm.startPrank(address(host));
+        token.onAccept(transfer);
+        token.onPostRequestTimeout(refund);
+        vm.stopPrank();
+        assertEq(sent().balanceOf(user), 105e6);
+    }
+
+    // A relayer the owner removes is refused again, on both callbacks.
+    function test_RevertWhen_RelayerIsRemoved() public {
+        (IncomingPostRequest memory transfer, PostRequestTimeout memory refund) = owed(relayer);
+        vm.prank(owner);
+        token.setRelayer(relayer, false);
+        assertFalse(token.isRelayer(relayer));
+        assertRefused(transfer, refund, relayer);
+    }
+
+    // setRelayer is owner only, refuses the zero address and emits RelayerSet when it allows or removes a relayer.
+    function test_SetRelayerIsOwnerOnly() public {
+        address next = makeAddr("next relayer");
+        vm.expectRevert(abi.encodeWithSelector(OwnableUpgradeable.OwnableUnauthorizedAccount.selector, user));
+        vm.prank(user);
+        token.setRelayer(next, true);
+        vm.startPrank(owner);
+        vm.expectRevert(BridgeFees.ZeroAddress.selector);
+        token.setRelayer(address(0), true);
+        vm.expectEmit(address(token));
+        emit HFT.RelayerSet(next, true);
+        token.setRelayer(next, true);
+        assertTrue(token.isRelayer(next));
+        vm.expectEmit(address(token));
+        emit HFT.RelayerSet(next, false);
+        token.setRelayer(next, false);
+        vm.stopPrank();
+        assertFalse(token.isRelayer(next));
+        assertTrue(token.isRelayer(relayer));
+    }
+
+    // A send below its destination's minimum reverts before anything moves, one at the minimum goes, the fee on top.
+    function test_RevertWhen_BelowMinimum() public {
+        setFees();
+        vm.prank(owner);
+        token.setMinAmount(polkadex, 10e6);
+        fund(user, 10e6 + FEE);
+        vm.expectRevert(abi.encodeWithSelector(HFT.BelowMinimum.selector, 10e6 - 1, 10e6));
+        send(user, params(10e6 - 1));
+        assertEq(sent().balanceOf(user), 10e6 + FEE);
+        assertEq(sent().balanceOf(collector), 0);
+        send(user, params(10e6));
+        assertEq(sent().balanceOf(user), 0);
+        assertEq(sent().balanceOf(collector), FEE);
+        assertEq(abi.decode(host.lastBody(), (HFT.Message)).amount, 10e6);
+    }
+
+    // setMinAmount is owner only and emits MinAmountSet, and zero turns the minimum off.
+    function test_SetMinAmountIsOwnerOnly() public {
+        bytes memory dest = polkadex;
+        setFees();
+        vm.expectRevert(abi.encodeWithSelector(OwnableUpgradeable.OwnableUnauthorizedAccount.selector, user));
+        vm.prank(user);
+        token.setMinAmount(polkadex, 10e6);
+        vm.expectEmit(address(token));
+        emit HFT.MinAmountSet(dest, 10e6);
+        vm.prank(owner);
+        token.setMinAmount(polkadex, 10e6);
+        assertEq(token.minAmountOf(polkadex), 10e6);
+        vm.expectEmit(address(token));
+        emit HFT.MinAmountSet(dest, 0);
+        vm.prank(owner);
+        token.setMinAmount(polkadex, 0);
+        assertEq(token.minAmountOf(polkadex), 0);
+        fund(user, 1 + FEE);
+        send(user, params(1)); // with no minimum, any amount the unit allows goes
+        assertEq(sent().balanceOf(collector), FEE);
+    }
+
+    // Each destination has its own minimum.
+    function test_MinAmountIsPerDestination() public {
+        bytes memory bsc = StateMachine.evm(56);
+        address peer = makeAddr("peer");
+        setFees();
+        vm.startPrank(owner);
+        token.addChain(bsc, abi.encodePacked(peer));
+        token.setFee(bsc, FEE, 1);
+        token.setMinAmount(polkadex, 10e6);
+        vm.stopPrank();
+        assertEq(token.minAmountOf(bsc), 0);
+        fund(user, 1e6 + FEE);
+        HFT.SendParams memory p = params(1e6);
+        vm.expectRevert(abi.encodeWithSelector(HFT.BelowMinimum.selector, 1e6, 10e6));
+        send(user, p);
+        p.dest = bsc;
+        p.to = abi.encodePacked(makeAddr("recipient"));
+        send(user, p);
+        assertEq(sent().balanceOf(user), 0);
+        vm.prank(owner);
+        token.setMinAmount(bsc, 5e6);
+        assertEq(token.minAmountOf(bsc), 5e6);
+        assertEq(token.minAmountOf(polkadex), 10e6);
+        vm.expectRevert(abi.encodeWithSelector(HFT.BelowMinimum.selector, 1e6, 5e6));
+        send(user, p);
+    }
+
+    // renounceOwnership always reverts, for the owner too, so the owner stays.
+    function test_RevertWhen_RenouncingOwnership() public {
+        vm.expectRevert(HFT.RenounceDisabled.selector);
+        vm.prank(owner);
+        token.renounceOwnership();
+        vm.expectRevert(HFT.RenounceDisabled.selector);
+        vm.prank(user);
+        token.renounceOwnership();
+        assertEq(token.owner(), owner);
     }
 
     // msg.value still pays Hyperbridge in native tokens; the bridge fee is paid in the token as well.
@@ -410,6 +574,35 @@ abstract contract PaidSendsTest is Test {
         assertEq(vm.load(proxy, bytes32(uint256(entry) + 2)), bytes32(uint256(1))); // Fee.unit
         assertEq(vm.load(proxy, bytes32(base + 1)), bytes32(uint256(uint160(collector))));
         assertEq(vm.load(proxy, bytes32(base + 2)), bytes32(0)); // no data allowed yet
+    }
+
+    /// The allowlist after the fee state: the mapping at `base` holds the relayer.
+    function assertRelayerSlot(address proxy, uint256 base) internal view {
+        assertEq(vm.load(proxy, keccak256(abi.encode(relayer, base))), bytes32(uint256(1)));
+    }
+
+    /// The minimums after the allowlist: none after an upgrade, then the mapping at `base` holds the one set.
+    function assertMinAmountSlot(address proxy, uint256 base) internal {
+        bytes memory dest = polkadex;
+        assertEq(IPaidSends(proxy).minAmountOf(polkadex), 0);
+        vm.prank(owner);
+        IPaidSends(proxy).setMinAmount(polkadex, 10e6);
+        assertEq(vm.load(proxy, keccak256(abi.encodePacked(dest, base))), bytes32(uint256(10e6)));
+    }
+
+    /// After an upgrade the allowlist is empty, so a delivery reverts until the owner allows the relayer, which is
+    /// why an upgrade sets it in the same run. Then `amount` arrives for `user`.
+    function assertAllowlistStartsEmpty(address proxy, uint256 amount) internal {
+        token = IPaidSends(proxy);
+        IncomingPostRequest memory transfer = incoming(user, amount);
+        assertFalse(token.isRelayer(relayer));
+        vm.expectRevert(abi.encodeWithSelector(HFT.UnauthorizedRelayer.selector, relayer));
+        vm.prank(address(host));
+        token.onAccept(transfer);
+        vm.prank(owner);
+        token.setRelayer(relayer, true);
+        vm.prank(address(host));
+        token.onAccept(transfer);
     }
 
     function slots(address proxy, uint256 count) internal view returns (bytes32[] memory values) {
@@ -487,9 +680,15 @@ contract PolkadexHyperFungibleTokenTest is PaidSendsTest {
         assertEq(upgraded.host(), address(host));
         assertEq(upgraded.dispatcher(), address(0xd15));
         assertEq(upgraded.supportedChain(polkadex), pallet);
-        assertFailsClosedThenPays(proxy, 500e6);
+        assertEq(upgraded.minAmountOf(polkadex), 0);
+        assertAllowlistStartsEmpty(proxy, 1e6);
+        assertEq(upgraded.balanceOf(user), 501e6);
+        assertFailsClosedThenPays(proxy, 501e6);
         assertEq(slots(proxy, 3), before);
         assertBridgeFeeSlots(proxy, 3);
+        assertRelayerSlot(proxy, 6);
+        assertMinAmountSlot(proxy, 7);
+        assertRelayerSlot(proxy, 6);
     }
 }
 
@@ -593,14 +792,16 @@ contract PolkadexWrappedHyperFungibleTokenTest is PaidSendsTest {
         assertEq(upgraded.underlying(), address(usdt));
         assertFalse(upgraded.isWeth());
         assertEq(upgraded.supportedChain(polkadex), pallet);
-        token = IPaidSends(proxy);
-        vm.prank(address(host));
-        upgraded.onAccept(incoming(user, 50e6)); // the locked funds still pay out
+        assertEq(upgraded.minAmountOf(polkadex), 0);
+        assertAllowlistStartsEmpty(proxy, 50e6); // the locked funds still pay out, once the relayer is allowed
         assertEq(usdt.balanceOf(user), 350e6);
         vm.prank(user);
         usdt.approve(proxy, 100e6 + FEE);
         assertFailsClosedThenPays(proxy, 350e6);
         assertEq(slots(proxy, 4), before);
         assertBridgeFeeSlots(proxy, 4);
+        assertRelayerSlot(proxy, 7);
+        assertMinAmountSlot(proxy, 8);
+        assertRelayerSlot(proxy, 7);
     }
 }

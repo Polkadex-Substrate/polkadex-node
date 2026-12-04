@@ -25,9 +25,27 @@ The two copies keep Polytope's Apache-2.0 notice and add one line saying they we
 - The owner can switch the host contract with `setHost`; `onlyHost` reads it on every call.
 - The wrapper pulls the amount plus the fee through the allowance and does not support WETH: `configure`
   refuses it.
+- Deliveries (`onAccept`) and timeouts (`onPostRequestTimeout`) revert with `UnauthorizedRelayer` unless the
+  relayer that submitted them is on the owner's allowlist (`setRelayer`, `isRelayer`), checked before anything is
+  minted, released or refunded. The list starts empty, also after an upgrade, so whoever deploys or upgrades
+  allows the relayer in the same run. When `onAccept` reverts, the host's `dispatchIncoming` deletes the
+  request's receipt and returns, and the delivery transaction itself goes through. The request so stays
+  undelivered and an allowed relayer can deliver it later. A refused timeout is put back the same way
+  (`dispatchTimeOut` restores the request commitment). The host is not vendored here: see
+  [`evm/src/core/EvmHost.sol`](https://github.com/polytope-labs/hyperbridge/blob/5a8f1719bb4c2364ddb09a039d7a72acb5e5b53e/evm/src/core/EvmHost.sol)
+  in polytope-labs/hyperbridge at 5a8f1719bb4c2364ddb09a039d7a72acb5e5b53e, the commit in
+  `lib/hyperbridge-core/COMMIT`. `test/ForkRelayers.t.sol` checks both against a deployed host.
+- `renounceOwnership` always reverts with `RenounceDisabled`. The ProxyAdmin's own `renounceOwnership` is left
+  as is and is never used.
+- Each destination can have a minimum send, set by the owner (`setMinAmount`, `minAmountOf`, 0 for none). A
+  send below it reverts with `BelowMinimum` before anything moves. It applies to the amount delivered, the fee
+  stays on top. On Polkadex a delivery below the asset's minimum balance, or below PDEX's existential deposit, to
+  a fresh account fails, and with timeout 0 it would never be refunded, so such a send is refused at the source.
+  The minimums sit after the allowlist, which keeps its slot.
 - The new state comes after Polytope's storage, so an existing proxy of their contracts can upgrade in place.
 
-`msg.value` still pays Hyperbridge's own relayer fee, and incoming transfers and timeout refunds are unchanged.
+`msg.value` still pays Hyperbridge's own relayer fee. Apart from the relayer check, incoming transfers and timeout
+refunds are unchanged.
 
 Sends use timeout 0: a transfer then never expires and arrives whenever the relayer can deliver it, so it never
 needs a refund, which is why a `to` the peer cannot credit is refused up front.
@@ -49,12 +67,13 @@ contracts import, unmodified, with their Apache-2.0 licences: hyperbridge `sdk/p
 ## Staging script
 
 `script/StageFees.s.sol` upgrades an existing token proxy and wrapper proxy to these contracts through their
-ProxyAdmins, sets the fee for sends to Polkadex, the fee collector and the `data` cap, and checks that the
-upstream state, the supply and the locked funds are unchanged. Run it as the ProxyAdmin owner. Without
-`--broadcast` it only simulates:
+ProxyAdmins, allows the relayer on each right after its upgrade, sets the fee and the minimum send for sends to
+Polkadex, the fee collector and the `data` cap, and checks that the upstream state, the supply and the locked funds
+are unchanged.
+Run it as the ProxyAdmin owner. Without `--broadcast` it only simulates:
 
 ```sh
-HFT_PROXY=<token proxy> WHFT_PROXY=<wrapper proxy> \
+HFT_PROXY=<token proxy> WHFT_PROXY=<wrapper proxy> RELAYER=<relayer> \
   forge script script/StageFees.s.sol --rpc-url <rpc> --sender <owner>
 ```
 
@@ -62,9 +81,86 @@ HFT_PROXY=<token proxy> WHFT_PROXY=<wrapper proxy> \
 |---|---|---|
 | `HFT_PROXY` | the token proxy | required |
 | `WHFT_PROXY` | the wrapper proxy | required |
+| `RELAYER` | the relayer allowed to deliver and submit timeouts | required |
 | `FEE_COLLECTOR` | the account the fees go to | the ProxyAdmin owner |
 | `HFT_FEE` | fee per send to Polkadex, in the token's units | `6e18` |
 | `WHFT_FEE` | fee per send to Polkadex, in the wrapped token's units | `1e6` |
 | `HFT_UNIT` | the token's amount unit to Polkadex | `1e6` (18 decimals to 12) |
 | `WHFT_UNIT` | the wrapped token's amount unit to Polkadex | `1` (same decimals) |
+| `MIN_SEND_TOKEN` | the smallest token send to Polkadex, in the token's units | `1e18` (1 PDEX) |
+| `MIN_SEND_WRAPPER` | the smallest wrapper send to Polkadex, in the wrapped token's units | `10000` (0.01 USDT) |
 | `MAX_DATA_LENGTH` | the longest `data` a send may carry, in bytes | `0` |
+
+## Mainnet deploy script
+
+`script/DeployMainnet.s.sol` deploys the token when `DEPLOY_TOKEN` is true and the USDT wrapper when
+`DEPLOY_WRAPPER` is true, each behind a proxy with its own ProxyAdmin. The deployer runs it with their own key
+(`--ledger`, or `--interactives 1`), configures what it deployed, then hands it and its ProxyAdmin to the Safe with
+`transferOwnership`. Both are single step, so the Safe signs nothing during the deployment. Every input comes from
+the environment, listed at the top of the script, and `script/MainnetChecks.sol` checks them all before anything
+is sent: addresses EIP-55 checksummed and not zero, the relayer and the collector not the Safe singleton, the host
+Ethereum mainnet's (`EVM-1`), the peer `pall_hft`, the units 1e6 for the token and 1 for USDT, and each minimum
+send a multiple of its unit, from the minimum on Polkadex (1 PDEX, 0.01 USDT) to 100 times it, as an extra zero
+would need the Safe to fix. Polkadex's state machine id comes from `StateMachine`, not from the environment.
+
+The launch has two phases, one run each, against the same Safe. Phase 1 deploys the USDT wrapper alone, with
+`DEPLOY_TOKEN=false DEPLOY_WRAPPER=true` and `MIN_SEND_WRAPPER=10000` (0.01 USDT, its minimum balance on
+Polkadex). Phase 2 deploys the PDEX token later, with `DEPLOY_TOKEN=true DEPLOY_WRAPPER=false` and
+`MIN_SEND_TOKEN=1000000000000000000` (1 PDEX, its existential deposit). Both flags are required and exactly one
+must be true, so a flag left over from the other phase cannot deploy a second live copy. Each run checks the Safe
+and its inputs, reads only the inputs of what it deploys (the `HFT_` ones
+and `MIN_SEND_TOKEN` for the token, `USDT`, the `WHFT_` ones and `MIN_SEND_WRAPPER` for the wrapper), sets the
+minimum before the handover, and hands over and checks only what it deployed. VerifyMainnet takes the same flags.
+
+The Safe must be 3 of 5 with exactly the five `SAFE_OWNERS`, and its nonce must be at least 1. That nonce is the
+proof of life: before the deployment the owners sign and execute one transaction of zero value from the Safe to
+itself. It is the one Safe signing round, before phase 1, and phase 2 finds the nonce already at 1 or more. A wrong
+Safe, or the Safe singleton, would otherwise take the owners for good.
+
+1. The owners execute the proof of life from the Safe, once.
+2. Dry run, then send, each gas limit from the chain's own estimate times 1.3:
+
+   ```sh
+   forge script script/DeployMainnet.s.sol --rpc-url <ethereum rpc> --sender <deployer>
+   forge script script/DeployMainnet.s.sol --rpc-url <ethereum rpc> --ledger --sender <deployer> \
+     --broadcast --slow --skip-simulation --gas-estimate-multiplier 130
+   ```
+
+   If the run stops part way, for example before its last `transferOwnership`, send the same command again from
+   the same directory with `--resume` added. forge then sends only what is left and deploys nothing twice. On a
+   fork of mainnet, phase 1 sent 10 transactions using about 3.63 million gas, with limits of about 4.72 million
+   at the estimate times 1.3.
+3. Gate: `script/VerifyMainnet.s.sol` reads everything back from the chain, read only, with the same environment.
+   It checks the Safe again, that the Safe owns what the run deployed and its ProxyAdmins, and the relayer, fees,
+   units, minimum send, collector, host, dispatcher, peer and data cap, and lists every address it checked and
+   every part it skipped. Nothing goes ahead on Polkadex until it passes. Phase 1 passes `WRAPPER`, phase 2
+   `TOKEN`:
+
+   ```sh
+   WRAPPER=<wrapper> forge script script/VerifyMainnet.s.sol --rpc-url <ethereum rpc>
+   ```
+
+## Fork tests
+
+`test/ForkRelayers.t.sol` runs against deployed proxies on a fork of their chain. It first upgrades them, on the
+fork only, to this branch's implementation, as whoever owns their ProxyAdmin. Then the real host delivers a
+request and a timeout from a relayer the proxies have not allowed, and from the allowed one. Refused, the delivery
+leaves no receipt and the timeout is put back, without reverting, and the allowed relayer then completes both. It
+is skipped unless `FORK_RPC_URL` is set:
+
+```sh
+FORK_RPC_URL=<rpc> FORK_RELAYER=<allowed relayer> HFT_PROXY=<token proxy> WHFT_PROXY=<wrapper proxy> \
+  forge test --match-contract ForkRelayersTest
+```
+
+`test/DeployMainnet.t.sol` runs DeployMainnet on a fork of Ethereum mainnet with a mock Safe, as the launch does:
+phase 1 the wrapper alone, then phase 2 the token alone against the same Safe, each followed by VerifyMainnet, with
+both flags false and both true refused. Each run refuses a Safe with the wrong threshold, owners or nonce and
+inputs it cannot trust, among them a minimum send that is missing, zero, uneven, below the minimum on Polkadex or
+over 100 times it, while both bounds pass, and reads only its own inputs. VerifyMainnet fails on
+another minimum and once a ProxyAdmin is left outside the Safe. It is skipped unless `MAINNET_RPC_URL` is set,
+and expects `MIN_SEND_TOKEN` and `MIN_SEND_WRAPPER` unset in the environment:
+
+```sh
+MAINNET_RPC_URL=<ethereum rpc> forge test --match-contract DeployMainnetTest
+```
