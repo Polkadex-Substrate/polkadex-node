@@ -150,8 +150,9 @@ singleton, the host Ethereum mainnet's (`EVM-1`), the peer `pall_hft`, the units
 each minimum send a multiple of its unit, from the minimum on Polkadex (1 PDEX, 0.01 USDT) to 100 times it, as an
 extra zero would need the Safe to fix, and each daily cap given twice, in its units (`DAILY_CAP_TOKEN`,
 `DAILY_CAP_WRAPPER`) and in whole tokens (`DAILY_CAP_TOKEN_WHOLE`, `DAILY_CAP_WRAPPER_WHOLE`). The two must agree,
-the whole tokens must be at most ten million, and the cap at least its minimum send, so a slip in the decimals or an
-extra zero fails. Each proxy takes its daily cap in `initialize`, and `PAUSER` is set before the handover, so the
+the whole tokens must be at most ten million, and the cap at least its minimum send, so a slip in the decimals fails.
+An extra zero typed in both still passes below ten million, so the script logs each cap in whole tokens to check by
+eye. Each proxy takes its daily cap in `initialize`, and `PAUSER` is set before the handover, so the
 Safe signs nothing for either. Polkadex's state machine id comes from `StateMachine`, not from the environment.
 
 The launch has two phases, one run each, against the same Safe. Phase 1 deploys the USDT wrapper alone, with

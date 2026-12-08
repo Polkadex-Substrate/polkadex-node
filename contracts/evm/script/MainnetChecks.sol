@@ -220,8 +220,9 @@ abstract contract MainnetChecks is Script {
 
     /// The most the token in `name` may pay out or mint per UTC day, deliveries and timeout refunds together, in its
     /// own units of `decimals` decimals. The input `name`_WHOLE gives the same cap in whole tokens, so a slip in the
-    /// decimals fails here, at most DAILY_CAP_CEILING of them, so extra zeros typed in both fail too. Not zero, as a
-    /// cap of 0 pays out nothing, and at least `minSend`.
+    /// decimals fails here. At most DAILY_CAP_CEILING of them, which stops a cap far too large, but an extra zero typed
+    /// in both still passes below it, so the whole tokens are logged for a check by eye. Not zero, as a cap of 0 pays
+    /// out nothing, and at least `minSend`.
     function dailyCap(string memory name, uint256 decimals, uint256 minSend) internal view returns (uint256 cap) {
         string memory wholeName = string.concat(name, "_WHOLE");
         cap = vm.envOr(name, uint256(0));
@@ -230,6 +231,7 @@ abstract contract MainnetChecks is Script {
         require(whole != 0, string.concat(wholeName, " is missing or zero"));
         require(whole <= DAILY_CAP_CEILING, string.concat(wholeName, " is over the ceiling"));
         require(cap == whole * 10 ** decimals, string.concat(name, " is not ", wholeName, " whole tokens"));
+        console.log(string.concat(wholeName, ", the daily cap in whole tokens"), whole);
         require(cap >= minSend, string.concat(name, " is below the minimum send"));
     }
 
