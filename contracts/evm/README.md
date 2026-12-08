@@ -86,8 +86,11 @@ as hex module ids with or without `0x`, matched on each request's `to`, in this 
 retry_modules = ["0x<token proxy>", "0x<wrapper proxy>"]
 ```
 
-That a refused payout is then delivered again is not proven yet. It will be proven on Sepolia before a cap goes
-to mainnet.
+This may not be enough. Tesseract sends the consensus update and the requests in one batch, and when the batch
+goes through it counts every request in it as delivered, a refused one too, see
+[`tesseract/messaging/evm/src/tx.rs`](https://github.com/polytope-labs/hyperbridge/blob/5a8f1719bb4c2364ddb09a039d7a72acb5e5b53e/tesseract/messaging/evm/src/tx.rs#L536).
+An allowed relayer can then send the same request again by hand once the day has room. Which way works will be
+proven on Sepolia before a cap goes to mainnet.
 
 ## Build and test
 
