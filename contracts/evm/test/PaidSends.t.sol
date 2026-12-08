@@ -71,6 +71,9 @@ contract MockWETH is ERC20 {
     }
 }
 
+/// A recipient that cannot take ETH, so a WETH payout to it falls back to WETH itself.
+contract RefusesEth {}
+
 /// What both Polkadex token contracts share.
 interface IPaidSends {
     function send(HFT.SendParams calldata params) external payable;
@@ -158,6 +161,9 @@ abstract contract PaidSendsTest is Test {
     /// A proxy on the implementation from before the daily cap (test/v1), configured as a live one is by
     /// configureV1, after `user` was paid 500e6 and sent 100e6 of it.
     function deployV1() internal virtual returns (address);
+
+    /// `by` calls initialize on the proxy under test, naming itself the owner.
+    function initializeAgain(address by) internal virtual;
 
     function setUp() public {
         token = deploy();
@@ -730,6 +736,75 @@ abstract contract PaidSendsTest is Test {
         assertEq(sent().balanceOf(user), 0);
     }
 
+    // One transfer or refund above the whole cap is refused on every day, fresh ones too, until the owner raises the
+    // cap. So the app must refuse such sends.
+    function test_OneTransferAboveTheWholeCapNeverPays() public {
+        setFees();
+        fund(user, 150e6 + FEE);
+        send(user, params(150e6));
+        PostRequestTimeout memory refund = timedOut(host.lastBody(), relayer);
+        capped(CAP);
+        for (uint256 day = 0; day < 3; day++) {
+            assertEq(token.leftToday(), CAP); // nothing paid out yet today
+            expectCapped(CAP + 1, CAP);
+            vm.expectRevert(abi.encodeWithSelector(DailyCap.DailyCapExceeded.selector, 150e6, CAP));
+            vm.prank(address(host));
+            token.onPostRequestTimeout(refund);
+            vm.warp(vm.getBlockTimestamp() + 1 days);
+        }
+        vm.prank(owner);
+        token.setDailyCap(CAP + 1 + 150e6);
+        deliver(CAP + 1);
+        vm.prank(address(host));
+        token.onPostRequestTimeout(refund);
+        assertEq(sent().balanceOf(user), CAP + 1 + 150e6);
+    }
+
+    // Twice the cap can leave within a second: the whole cap at 23:59:59 UTC and the whole cap again at 00:00:00.
+    function test_TwoFullCapsEitherSideOfMidnight() public {
+        uint256 midnight = 20_000 days; // 00:00:00 UTC on 4 October 2024
+        vm.prank(owner);
+        token.setDailyCap(CAP);
+        vm.warp(midnight - 1);
+        deliver(CAP);
+        expectCapped(1, 0);
+        vm.warp(midnight);
+        deliver(CAP);
+        expectCapped(1, 0);
+        assertEq(sent().balanceOf(user), 2 * CAP);
+    }
+
+    // On a day of deliveries and refunds mixed, each takes its share of the same cap in the order it arrives, and once
+    // the cap is used up the next one is refused, delivery or refund, until the next day.
+    function test_MixedDayOfDeliveriesAndRefunds() public {
+        setFees();
+        fund(user, 55e6 + 3 * FEE);
+        send(user, params(40e6));
+        PostRequestTimeout memory first = timedOut(host.lastBody(), relayer);
+        send(user, params(10e6));
+        PostRequestTimeout memory second = timedOut(host.lastBody(), relayer);
+        send(user, params(5e6));
+        PostRequestTimeout memory third = timedOut(host.lastBody(), relayer);
+        capped(CAP);
+        deliver(30e6);
+        vm.prank(address(host));
+        token.onPostRequestTimeout(first);
+        deliver(20e6);
+        vm.prank(address(host));
+        token.onPostRequestTimeout(second);
+        assertEq(token.usedToday(), CAP);
+        expectCapped(1, 0);
+        vm.expectRevert(abi.encodeWithSelector(DailyCap.DailyCapExceeded.selector, 5e6, 0));
+        vm.prank(address(host));
+        token.onPostRequestTimeout(third);
+        assertEq(sent().balanceOf(user), CAP);
+        vm.warp(vm.getBlockTimestamp() + 1 days);
+        vm.prank(address(host));
+        token.onPostRequestTimeout(third);
+        assertEq(token.usedToday(), 5e6);
+        assertEq(sent().balanceOf(user), CAP + 5e6);
+    }
+
     // Only the owner sets the daily cap and the pauser, each with its event.
     function test_OnlyTheOwnerSetsTheCapAndThePauser() public {
         bytes memory notOwner = abi.encodeWithSelector(OwnableUpgradeable.OwnableUnauthorizedAccount.selector, user);
@@ -816,7 +891,7 @@ abstract contract PaidSendsTest is Test {
         token.transferOwnership(pauser);
         vm.expectRevert(HyperApp.UnauthorizedCall.selector);
         token.onAccept(incoming(pauser, 1));
-        vm.expectRevert(abi.encodeWithSelector(HFT.NotProxyAdmin.selector, pauser));
+        vm.expectRevert(Initializable.InvalidInitialization.selector);
         token.initializeDailyCap(OPEN_CAP + 1);
         token.pause();
         vm.stopPrank();
@@ -848,16 +923,35 @@ abstract contract PaidSendsTest is Test {
         assertTrue(token.paused());
     }
 
-    // On a fresh proxy initializeDailyCap is refused to everyone but its ProxyAdmin, the owner too, so the cap set in
-    // initialize can only change through setDailyCap.
-    function test_RevertWhen_InitializeDailyCapOutsideAnUpgrade() public {
-        vm.expectRevert(abi.encodeWithSelector(HFT.NotProxyAdmin.selector, user));
+    // A proxy deployed with its cap is already at version 2, so initializeDailyCap never runs on it: not for a user,
+    // not for the owner, and not for the ProxyAdmin inside an upgrade. Only setDailyCap changes the cap.
+    function test_RevertWhen_InitializeDailyCapOnAFreshProxy() public {
+        vm.expectRevert(Initializable.InvalidInitialization.selector);
         vm.prank(user);
         token.initializeDailyCap(1);
-        vm.expectRevert(abi.encodeWithSelector(HFT.NotProxyAdmin.selector, owner));
+        vm.expectRevert(Initializable.InvalidInitialization.selector);
         vm.prank(owner);
         token.initializeDailyCap(1);
+        address next = implementation();
+        vm.expectRevert(Initializable.InvalidInitialization.selector);
+        upgrade(address(token), next, abi.encodeCall(IPaidSends.initializeDailyCap, (1)));
         assertEq(token.dailyCap(), OPEN_CAP);
+    }
+
+    // initialize runs only on a proxy that was never initialized: not again on a fresh one, and not on a proxy
+    // upgraded from the implementation before the cap, where it would hand the token to someone else.
+    function test_RevertWhen_InitializeOnAnInitializedProxy() public {
+        vm.expectRevert(Initializable.InvalidInitialization.selector);
+        initializeAgain(user);
+        address proxy = deployV1();
+        upgrade(proxy, implementation(), "");
+        vm.expectRevert(Initializable.InvalidInitialization.selector);
+        initializeAgain(user);
+        upgrade(proxy, implementation(), abi.encodeCall(IPaidSends.initializeDailyCap, (CAP)));
+        vm.expectRevert(Initializable.InvalidInitialization.selector);
+        initializeAgain(user);
+        assertEq(token.owner(), owner);
+        assertEq(token.dailyCap(), CAP);
     }
 
     /// What a live proxy on the implementation before the daily cap has set: the Polkadex peer, the relayer, the
@@ -1041,6 +1135,11 @@ contract PolkadexHyperFungibleTokenTest is PaidSendsTest {
         return 8;
     }
 
+    function initializeAgain(address by) internal override {
+        vm.prank(by);
+        HFT(address(token)).initialize("Polkadex", "PDEX", by, OPEN_CAP);
+    }
+
     function deployV1() internal override returns (address proxy) {
         bytes memory init = abi.encodeCall(HFTv1.initialize, ("Polkadex", "PDEX", owner));
         proxy = address(new TransparentUpgradeableProxy(address(new HFTv1()), owner, init));
@@ -1132,6 +1231,11 @@ contract PolkadexWrappedHyperFungibleTokenTest is PaidSendsTest {
 
     function capSlot() internal pure override returns (uint256) {
         return 9;
+    }
+
+    function initializeAgain(address by) internal override {
+        vm.prank(by);
+        WHFT(payable(address(token))).initialize(by, OPEN_CAP);
     }
 
     function deployV1() internal override returns (address proxy) {
@@ -1252,8 +1356,8 @@ contract PolkadexWrappedHyperFungibleTokenTest is PaidSendsTest {
         assertDailyCapSlots(proxy, 9, OPEN_CAP);
     }
 
-    // An upstream wrapper configured for WETH before its upgrade still pays out in ETH. That path counts against the
-    // cap too, deliveries and refunds alike.
+    // An upstream wrapper configured for WETH before its upgrade still pays out in ETH, or in WETH to a recipient that
+    // cannot take ETH. Both count against the cap, deliveries and refunds alike, on a mixed day.
     function test_WethPathCountsAgainstTheCap() public {
         MockWETH weth = new MockWETH();
         bytes memory init = abi.encodeCall(UpstreamWHFT.initialize, (owner));
@@ -1279,21 +1383,29 @@ contract PolkadexWrappedHyperFungibleTokenTest is PaidSendsTest {
             abi.encode(HFT.Message({from: from, to: abi.encodePacked(bytes32(uint256(7))), amount: 50e6, data: ""}));
         PostRequestTimeout memory refund = timedOut(body, relayer);
 
+        address noEth = address(new RefusesEth());
+
         vm.startPrank(address(host));
         token.onAccept(incoming(user, 60e6));
         assertEq(user.balance, 60e6);
-        vm.expectRevert(abi.encodeWithSelector(DailyCap.DailyCapExceeded.selector, 50e6, 40e6));
+        token.onAccept(incoming(noEth, 30e6)); // paid in WETH
+        assertEq(weth.balanceOf(noEth), 30e6);
+        vm.expectRevert(abi.encodeWithSelector(DailyCap.DailyCapExceeded.selector, 50e6, 10e6));
         token.onAccept(incoming(user, 50e6));
-        vm.expectRevert(abi.encodeWithSelector(DailyCap.DailyCapExceeded.selector, 50e6, 40e6));
+        vm.expectRevert(abi.encodeWithSelector(DailyCap.DailyCapExceeded.selector, 50e6, 10e6));
         token.onPostRequestTimeout(refund);
         vm.warp(vm.getBlockTimestamp() + 1 days);
         token.onPostRequestTimeout(refund);
-        token.onAccept(incoming(user, 50e6));
+        token.onAccept(incoming(user, 40e6));
+        vm.expectRevert(abi.encodeWithSelector(DailyCap.DailyCapExceeded.selector, 11e6, 10e6));
+        token.onAccept(incoming(noEth, 11e6));
+        token.onAccept(incoming(noEth, 10e6));
         vm.expectRevert(abi.encodeWithSelector(DailyCap.DailyCapExceeded.selector, 1, 0));
         token.onAccept(incoming(user, 1));
         vm.stopPrank();
-        assertEq(user.balance, 160e6);
+        assertEq(user.balance, 150e6);
+        assertEq(weth.balanceOf(noEth), 40e6);
         assertEq(token.usedToday(), CAP);
-        assertEq(weth.balanceOf(proxy), 40e6);
+        assertEq(weth.balanceOf(proxy), 10e6);
     }
 }

@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 // Test fixture: src/PolkadexHyperFungibleToken.sol as it was before the daily cap and the pauser, renamed.
-// The upgrade tests start from it, as the live proxies do.
+// Kept as the upgrade tests' start: it compiles to the code the live Sepolia proxies run, metadata aside.
 pragma solidity ^0.8.17;
 
 import {ERC20Upgradeable} from "@openzeppelin/contracts-upgradeable/token/ERC20/ERC20Upgradeable.sol";

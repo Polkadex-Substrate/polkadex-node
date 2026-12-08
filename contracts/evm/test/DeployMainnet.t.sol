@@ -49,12 +49,12 @@ contract MockSafe {
 /// run as the launch runs it: phase 1 the wrapper alone, phase 2 the token alone against the same Safe, each followed
 /// by VerifyMainnet. Each run refuses a Safe that is not 3 of 5 with the expected owners and a proof of life and
 /// inputs it cannot trust, among them a minimum send that is missing, zero, uneven, below the minimum on Polkadex or
-/// over 100 times it, a daily cap that is missing, zero or below the minimum send, and a pauser that is not
-/// checksummed or is the Safe singleton, and reads only its own inputs. Both flags false, or both true, are refused.
-/// VerifyMainnet fails on another minimum, daily cap or pauser and once a ProxyAdmin is left outside the Safe. The
-/// daily caps here are synthetic. Skipped unless MAINNET_RPC_URL is set, and expects MIN_SEND_TOKEN, MIN_SEND_WRAPPER,
-/// DAILY_CAP_TOKEN and DAILY_CAP_WRAPPER unset in the environment. One test only, as the scripts read the process
-/// environment.
+/// over 100 times it, a daily cap that is missing, zero, not the same number of whole tokens as its _WHOLE twin, over
+/// the ceiling or below the minimum send, and a pauser that is not checksummed or is the Safe singleton, and reads only
+/// its own inputs. Both flags false, or both true, are refused. VerifyMainnet fails on another minimum, daily cap or
+/// pauser, on an implementation that is not this build, and once a ProxyAdmin is left outside the Safe. The daily caps
+/// here are synthetic. Skipped unless MAINNET_RPC_URL is set, and expects MIN_SEND_TOKEN, MIN_SEND_WRAPPER and the
+/// DAILY_CAP_ inputs unset in the environment. One test only, as the scripts read the process environment.
 contract DeployMainnetTest is Test {
     address internal constant ISMP_HOST = 0x620128E2B19193d6Bd244a3AC8D3bBa0541B19c3;
     address internal constant CALL_DISPATCHER = 0xE2C7e576E26E0bE7aC97c6fE925bcDAbD87c4bEd;
@@ -100,9 +100,19 @@ contract DeployMainnetTest is Test {
         verifier.run();
         vm.setEnv("MIN_SEND_WRAPPER", "10000"); // 0.01 USDT
         refused(deployment, safe, "DAILY_CAP_WRAPPER is missing or zero"); // not set yet
-        vm.setEnv("DAILY_CAP_WRAPPER", "123456000"); // 123.456 USDT
+        vm.setEnv("DAILY_CAP_WRAPPER", "123000000"); // 123 USDT
+        refused(deployment, safe, "DAILY_CAP_WRAPPER_WHOLE is missing or zero"); // not set yet
+        vm.setEnv("DAILY_CAP_WRAPPER_WHOLE", "123");
         refusedInput(deployment, safe, "DAILY_CAP_WRAPPER", "0", "DAILY_CAP_WRAPPER is missing or zero");
-        refusedInput(deployment, safe, "DAILY_CAP_WRAPPER", "9999", "DAILY_CAP_WRAPPER is below the minimum send");
+        string memory notWhole = "DAILY_CAP_WRAPPER is not DAILY_CAP_WRAPPER_WHOLE whole tokens";
+        refusedInput(deployment, safe, "DAILY_CAP_WRAPPER", "123000000000000000000", notWhole); // 18 decimals, a slip
+        refusedInput(deployment, safe, "DAILY_CAP_WRAPPER", "123000001", notWhole);
+        refusedInput(deployment, safe, "DAILY_CAP_WRAPPER_WHOLE", "1230", notWhole); // an extra zero in one of the two
+        string[2] memory wrapperCap = ["DAILY_CAP_WRAPPER", "DAILY_CAP_WRAPPER_WHOLE"];
+        string memory wrapperCapOver = "DAILY_CAP_WRAPPER_WHOLE is over the ceiling";
+        refusedInputs(deployment, safe, wrapperCap, ["10000001000000", "10000001"], wrapperCapOver);
+        passes(check, wrapperCap, ["10000000000000", "10000000"]); // ten million USDT, the ceiling
+        passes(check, wrapperCap, ["123000000", "123"]);
         refusedInput(deployment, safe, "MIN_SEND_WRAPPER", "0", "MIN_SEND_WRAPPER is missing or zero");
         refusedInput(deployment, safe, "MIN_SEND_WRAPPER", "1", "MIN_SEND_WRAPPER is below the minimum on Polkadex");
         refusedInput(deployment, safe, "MIN_SEND_WRAPPER", "9999", "MIN_SEND_WRAPPER is below the minimum on Polkadex");
@@ -126,11 +136,21 @@ contract DeployMainnetTest is Test {
         refusedInput(deployment, safe, "PAUSER", vm.toString(singleton), "PAUSER is the Safe singleton");
         refusedInput(deployment, safe, "POLKADEX_PEER", "0x70616c6c5f686675", "POLKADEX_PEER is not pall_hft");
         refusedInput(deployment, safe, "WHFT_UNIT", "1000000", "WHFT_UNIT does not match USDT's decimals");
-        unused(["HFT_NAME", "HFT_SYMBOL", "HFT_FEE", "HFT_UNIT", "MIN_SEND_TOKEN", "DAILY_CAP_TOKEN"]);
+        unused(
+            [
+                "HFT_NAME",
+                "HFT_SYMBOL",
+                "HFT_FEE",
+                "HFT_UNIT",
+                "MIN_SEND_TOKEN",
+                "DAILY_CAP_TOKEN",
+                "DAILY_CAP_TOKEN_WHOLE"
+            ]
+        );
         (address token, address wrapper) = deployment.run();
         assertEq(token, address(0));
         assertEq(minAmountOf(wrapper), 10000);
-        assertEq(PolkadexHyperFungibleToken(wrapper).dailyCap(), 123456000);
+        assertEq(PolkadexHyperFungibleToken(wrapper).dailyCap(), 123e6);
         assertEq(PolkadexHyperFungibleToken(wrapper).pauser(), makeAddr("pauser"));
         vm.setEnv("WRAPPER", vm.toString(wrapper));
         verifier.run();
@@ -138,13 +158,22 @@ contract DeployMainnetTest is Test {
         vm.expectRevert(bytes("minimum send not set"));
         verifier.run();
         vm.setEnv("MIN_SEND_WRAPPER", "10000");
-        refusedByVerify(verifier, "DAILY_CAP_WRAPPER", "123456001", "daily cap not set");
+        refusedByVerify(verifier, wrapperCap, ["124000000", "124"], "daily cap not set");
         refusedByVerify(verifier, "PAUSER", vm.toString(makeAddr("another pauser")), "pauser not set");
+        // VerifyMainnet holds the implementation to this build
+        address implementation = address(uint160(uint256(vm.load(wrapper, ERC1967Utils.IMPLEMENTATION_SLOT))));
+        bytes memory built = implementation.code;
+        vm.etch(implementation, hex"00");
+        vm.expectRevert(bytes("the wrapper implementation is not this build"));
+        verifier.run();
+        vm.etch(implementation, built);
+        verifier.run();
 
         // phase 2 later, the token alone, against the same Safe with its proof of life already done
         setInputs(owners);
         vm.setEnv("MIN_SEND_TOKEN", "1000000000000000000"); // 1 PDEX
         vm.setEnv("DAILY_CAP_TOKEN", "12345000000000000000000"); // 12,345 PDEX
+        vm.setEnv("DAILY_CAP_TOKEN_WHOLE", "12345");
         flags(true, false);
         refused(deployment, new MockSafe(singleton, owners, 3, 0), "the Safe has not executed its proof of life yet");
         refusedInput(deployment, safe, "HFT_UNIT", "1", "HFT_UNIT is not 1e6");
@@ -160,11 +189,31 @@ contract DeployMainnetTest is Test {
         passes(check, "MIN_SEND_TOKEN", "100000000000000000000"); // 100 PDEX, the upper bound
         passes(check, "MIN_SEND_TOKEN", "1000000000000000000"); // 1 PDEX, the lower bound
         refusedInput(deployment, safe, "DAILY_CAP_TOKEN", "0", "DAILY_CAP_TOKEN is missing or zero");
+        refusedInput(deployment, safe, "DAILY_CAP_TOKEN_WHOLE", "0", "DAILY_CAP_TOKEN_WHOLE is missing or zero");
+        string memory tokenNotWhole = "DAILY_CAP_TOKEN is not DAILY_CAP_TOKEN_WHOLE whole tokens";
+        refusedInput(deployment, safe, "DAILY_CAP_TOKEN", "12345000000000000", tokenNotWhole); // 12 decimals, a slip
+        refusedInput(deployment, safe, "DAILY_CAP_TOKEN", "123450000000000000000000", tokenNotWhole); // an extra zero
+        string[2] memory tokenCap = ["DAILY_CAP_TOKEN", "DAILY_CAP_TOKEN_WHOLE"];
+        string memory tokenCapOver = "DAILY_CAP_TOKEN_WHOLE is over the ceiling";
+        refusedInputs(deployment, safe, tokenCap, ["10000001000000000000000000", "10000001"], tokenCapOver);
+        passes(check, tokenCap, ["10000000000000000000000000", "10000000"]); // ten million PDEX, the ceiling
+        vm.setEnv("MIN_SEND_TOKEN", "100000000000000000000"); // 100 PDEX
         string memory capBelow = "DAILY_CAP_TOKEN is below the minimum send";
-        refusedInput(deployment, safe, "DAILY_CAP_TOKEN", "999999999999000000", capBelow); // 1 PDEX less one unit
-        passes(check, "DAILY_CAP_TOKEN", "1000000000000000000"); // the minimum send, the lower bound
-        vm.setEnv("DAILY_CAP_TOKEN", "12345000000000000000000");
-        unused(["USDT", "WHFT_FEE", "WHFT_UNIT", "WRAPPER", "MIN_SEND_WRAPPER", "DAILY_CAP_WRAPPER"]);
+        refusedInputs(deployment, safe, tokenCap, ["99000000000000000000", "99"], capBelow);
+        passes(check, tokenCap, ["100000000000000000000", "100"]); // the minimum send, the lower bound
+        vm.setEnv("MIN_SEND_TOKEN", "1000000000000000000");
+        passes(check, tokenCap, ["12345000000000000000000", "12345"]);
+        unused(
+            [
+                "USDT",
+                "WHFT_FEE",
+                "WHFT_UNIT",
+                "WRAPPER",
+                "MIN_SEND_WRAPPER",
+                "DAILY_CAP_WRAPPER",
+                "DAILY_CAP_WRAPPER_WHOLE"
+            ]
+        );
         (token, wrapper) = deployment.run();
         assertEq(wrapper, address(0));
         assertEq(minAmountOf(token), 1e18);
@@ -172,7 +221,7 @@ contract DeployMainnetTest is Test {
         assertEq(PolkadexHyperFungibleToken(token).pauser(), makeAddr("pauser"));
         vm.setEnv("TOKEN", vm.toString(token));
         verifier.run();
-        refusedByVerify(verifier, "DAILY_CAP_TOKEN", "12345000000000000000001", "daily cap not set");
+        refusedByVerify(verifier, tokenCap, ["12346000000000000000000", "12346"], "daily cap not set");
 
         // a run that stopped before its last transferOwnership leaves a ProxyAdmin outside the Safe
         ProxyAdmin tokenAdmin = ProxyAdmin(address(uint160(uint256(vm.load(token, ERC1967Utils.ADMIN_SLOT)))));
@@ -187,6 +236,12 @@ contract DeployMainnetTest is Test {
     function passes(InputsCheck check, string memory name, string memory value) internal {
         vm.setEnv(name, value);
         check.run();
+    }
+
+    /// `values` for the inputs `names` pass every input check together, and stay set.
+    function passes(InputsCheck check, string[2] memory names, string[2] memory values) internal {
+        vm.setEnv(names[0], values[0]);
+        passes(check, names[1], values[1]);
     }
 
     /// The deployment refuses `safe` with `reason`, before it sends anything.
@@ -207,6 +262,22 @@ contract DeployMainnetTest is Test {
         vm.setEnv(name, kept);
     }
 
+    /// VerifyMainnet fails with `reason` while the inputs `names` are `values`, then the inputs are put back.
+    function refusedByVerify(
+        VerifyMainnet verifier,
+        string[2] memory names,
+        string[2] memory values,
+        string memory reason
+    ) internal {
+        string[2] memory kept = [vm.envString(names[0]), vm.envString(names[1])];
+        vm.setEnv(names[0], values[0]);
+        vm.setEnv(names[1], values[1]);
+        vm.expectRevert(bytes(reason));
+        verifier.run();
+        vm.setEnv(names[0], kept[0]);
+        vm.setEnv(names[1], kept[1]);
+    }
+
     /// With the right Safe, the deployment refuses `value` for the input `name` with `reason`, then the input is put back.
     function refusedInput(
         DeployMainnet deployment,
@@ -221,13 +292,30 @@ contract DeployMainnetTest is Test {
         vm.setEnv(name, kept);
     }
 
+    /// With the right Safe, the deployment refuses the inputs `names` set to `values` together with `reason`, then
+    /// they are put back.
+    function refusedInputs(
+        DeployMainnet deployment,
+        MockSafe safe,
+        string[2] memory names,
+        string[2] memory values,
+        string memory reason
+    ) internal {
+        string[2] memory kept = [vm.envString(names[0]), vm.envString(names[1])];
+        vm.setEnv(names[0], values[0]);
+        vm.setEnv(names[1], values[1]);
+        refused(deployment, safe, reason);
+        vm.setEnv(names[0], kept[0]);
+        vm.setEnv(names[1], kept[1]);
+    }
+
     function flags(bool token, bool wrapper) internal {
         vm.setEnv("DEPLOY_TOKEN", token ? "true" : "false");
         vm.setEnv("DEPLOY_WRAPPER", wrapper ? "true" : "false");
     }
 
     /// Inputs this run must not read: reading one would revert.
-    function unused(string[6] memory names) internal {
+    function unused(string[7] memory names) internal {
         for (uint256 k = 0; k < names.length; k++) {
             vm.setEnv(names[k], "unused");
         }
