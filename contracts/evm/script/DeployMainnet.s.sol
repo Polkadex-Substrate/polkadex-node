@@ -35,8 +35,9 @@ import {MainnetChecks} from "./MainnetChecks.sol";
 /// example before its last transferOwnership, send the same command again from the same directory with --resume
 /// added: forge sends only what is left and deploys nothing twice. Then run VerifyMainnet with the same flags, and
 /// TOKEN, WRAPPER or both. Nothing goes ahead on Polkadex until it passes.
-/// Env, all required (the HFT_ inputs, MIN_SEND_TOKEN and DAILY_CAP_TOKEN only with the token, USDT, the WHFT_ inputs,
-/// MIN_SEND_WRAPPER and DAILY_CAP_WRAPPER only with the wrapper), every address EIP-55 checksummed:
+/// Env, all required (the HFT_ inputs, MIN_SEND_TOKEN and the DAILY_CAP_TOKEN inputs only with the token, USDT, the
+/// WHFT_ inputs, MIN_SEND_WRAPPER and the DAILY_CAP_WRAPPER inputs only with the wrapper), every address EIP-55
+/// checksummed:
 ///   DEPLOY_TOKEN      true to deploy the PDEX token (phase 2)
 ///   DEPLOY_WRAPPER    true to deploy the USDT wrapper (phase 1). Exactly one of the two must be true.
 ///   SAFE              the 3 of 5 Safe that will own what is deployed and its ProxyAdmins
@@ -53,12 +54,14 @@ import {MainnetChecks} from "./MainnetChecks.sol";
 ///                     PDEX's existential deposit there, to 100 PDEX: 1 PDEX is 1000000000000000000
 ///   DAILY_CAP_TOKEN   the most the token mints per UTC day, deliveries and timeout refunds together, in its own
 ///                     units, at least MIN_SEND_TOKEN
+///   DAILY_CAP_TOKEN_WHOLE   the same cap in whole PDEX, at most ten million, so a slip in the decimals fails
 ///   USDT              the ERC-20 the wrapper locks
 ///   WHFT_FEE, WHFT_UNIT   the wrapper's fee for sends to Polkadex, in USDT, and its amount unit, 1 for USDT
 ///   MIN_SEND_WRAPPER  the smallest wrapper send to Polkadex, in USDT units, a multiple of WHFT_UNIT from 0.01 USDT,
 ///                     its minimum balance there, to 1 USDT: 0.01 USDT is 10000
 ///   DAILY_CAP_WRAPPER the most the wrapper pays out per UTC day, deliveries and timeout refunds together, in USDT
 ///                     units, at least MIN_SEND_WRAPPER
+///   DAILY_CAP_WRAPPER_WHOLE the same cap in whole USDT, at most ten million, so a slip in the decimals fails
 contract DeployMainnet is MainnetChecks {
     function run() external returns (address token, address wrapper) {
         Inputs memory i = inputs();

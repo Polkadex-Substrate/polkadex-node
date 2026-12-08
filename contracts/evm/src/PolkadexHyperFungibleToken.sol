@@ -213,13 +213,20 @@ contract PolkadexHyperFungibleToken is
         _;
     }
 
+    /// @notice Polkadex: only on a proxy that was never initialized, where `initializer` would run
+    modifier onlyFresh() {
+        if (_getInitializedVersion() != 0) revert InvalidInitialization();
+        _;
+    }
+
     /// @custom:oz-upgrades-unsafe-allow constructor
     constructor() {
         _disableInitializers();
     }
 
     /**
-     * @notice Initializes the token with a name, symbol, owner and daily cap
+     * @notice Initializes the token with a name, symbol, owner and daily cap. Polkadex: only on a proxy that was never
+     * initialized, and as version 2, the version initializeDailyCap sets, so initializeDailyCap never runs after it.
      * @param name The name of the token
      * @param symbol The symbol of the token
      * @param initialOwner The address that will own this contract
@@ -228,7 +235,8 @@ contract PolkadexHyperFungibleToken is
     function initialize(string memory name, string memory symbol, address initialOwner, uint256 initialDailyCap)
         public
         virtual
-        initializer
+        onlyFresh
+        reinitializer(2)
     {
         __HyperFungibleToken_init(name, symbol, initialOwner);
         _dailyCap.set(initialDailyCap);
@@ -238,7 +246,8 @@ contract PolkadexHyperFungibleToken is
      * @notice Polkadex: sets the daily cap on a proxy initialized before the cap existed, in the transaction that
      * upgrades it: `ProxyAdmin.upgradeAndCall(proxy, implementation, abi.encodeCall(initializeDailyCap, (cap)))`. So
      * the proxy never runs this implementation without a cap. Only the proxy's ProxyAdmin can call it, which it does
-     * only inside an upgrade, and only once.
+     * only inside an upgrade, and only once. A proxy deployed with initialize is at version 2 already, so this never
+     * runs on it.
      * @param initialDailyCap The most deliveries and timeout refunds may mint per UTC day (0 for nothing)
      */
     function initializeDailyCap(uint256 initialDailyCap) external reinitializer(2) {

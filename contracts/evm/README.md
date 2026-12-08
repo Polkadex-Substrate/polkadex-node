@@ -48,21 +48,46 @@ The two copies keep Polytope's Apache-2.0 notice and add one line saying they we
   00:00 UTC. A payout that would take the day over the cap reverts with `DailyCapExceeded(amount, left)` before
   anything is minted, released or refunded, on the WETH path too. A cap of 0 pays out nothing. Lowering the cap
   below what was paid out today leaves nothing for the rest of the day, raising it frees the difference at once.
-  A new proxy takes its cap in `initialize`. An existing proxy takes it in the upgrade itself, `upgradeAndCall`
-  with `initializeDailyCap`, which only the ProxyAdmin can call, and only once. The host treats a delivery or a
-  refund the cap refuses as it treats one from a relayer that is not allowed, so it goes through on a later day.
-  The cap sits after the minimums.
+  A new proxy takes its cap in `initialize`, which runs only on a proxy that was never initialized. An existing
+  proxy takes it in the upgrade itself, `upgradeAndCall` with `initializeDailyCap`, which only the ProxyAdmin can
+  call, once per proxy, and never on a proxy deployed with a cap. After that only the owner's `setDailyCap`
+  changes it. The host treats a delivery or a refund the cap refuses as it treats one from a relayer that is not
+  allowed, and allows the same request to be delivered again later. Whether it is delivered again is up to the
+  relayer, see [Relayer](#relayer). The cap sits after the minimums.
 - The owner can set one pauser (`setPauser`, `pauser`, the zero address for none). It can call `pause` and
   nothing else, `unpause` stays with the owner. A pause stops sends, deliveries and timeout refunds, and on the
-  token also transfers. A refused delivery or refund is kept by the host as above, and goes through once the owner
-  unpauses. The pauser sits after the cap.
+  token also transfers. A delivery or refund refused while paused is kept by the host as above, so the same
+  request can be delivered again after the owner unpauses. The pauser sits after the cap.
 - The new state comes after Polytope's storage, so an existing proxy of their contracts can upgrade in place.
+
+Three things follow from a daily cap. Two caps can leave within seconds of each other, one just before 00:00 UTC
+and one just after. Anyone with funds can use up the day's cap by sending the same funds back and forth, paying
+only the fees. One transfer or refund above the whole cap never pays, on any day, until the Safe raises the cap,
+so the app must refuse such sends.
 
 `msg.value` still pays Hyperbridge's own relayer fee. Apart from the relayer check and the daily cap, incoming
 transfers and timeout refunds are unchanged.
 
 Sends use timeout 0: a transfer then never expires and arrives whenever the relayer can deliver it, so it never
 needs a refund, which is why a `to` the peer cannot credit is refused up front.
+
+## Relayer
+
+The host keeps a delivery or a refund that the daily cap or a pause refused, so the same request can be delivered
+again. Delivering it again is the relayer's job. The relayer at the same hyperbridge commit, tesseract, tries
+again only requests addressed to a module listed in its `retry_modules`, and drops any other undelivered request
+with no event and no failed transaction, see
+[`tesseract/messaging/messaging/src/outbound.rs`](https://github.com/polytope-labs/hyperbridge/blob/5a8f1719bb4c2364ddb09a039d7a72acb5e5b53e/tesseract/messaging/messaging/src/outbound.rs#L638).
+A dropped request sent with timeout 0 is never refunded either. Our relayer must list both proxies in its config,
+as hex module ids with or without `0x`, matched on each request's `to`, in this entry.
+
+```toml
+[relayer]
+retry_modules = ["0x<token proxy>", "0x<wrapper proxy>"]
+```
+
+That a refused payout is then delivered again is not proven yet. It will be proven on Sepolia before a cap goes
+to mainnet.
 
 ## Build and test
 
@@ -98,8 +123,8 @@ HFT_PROXY=<token proxy> WHFT_PROXY=<wrapper proxy> RELAYER=<relayer> \
 | `HFT_PROXY` | the token proxy | required |
 | `WHFT_PROXY` | the wrapper proxy | required |
 | `RELAYER` | the relayer allowed to deliver and submit timeouts | required |
-| `DAILY_CAP_TOKEN` | the most the token mints per UTC day, in its units, not 0 | required |
-| `DAILY_CAP_WRAPPER` | the most the wrapper pays out per UTC day, in the wrapped token's units, not 0 | required |
+| `DAILY_CAP_TOKEN` | the most the token mints per UTC day, in its units, not 0 and at least `MIN_SEND_TOKEN` | required |
+| `DAILY_CAP_WRAPPER` | the most the wrapper pays out per UTC day, in the wrapped token's units, not 0 and at least `MIN_SEND_WRAPPER` | required |
 | `PAUSER` | the account that can pause, besides the owner | none |
 | `FEE_COLLECTOR` | the account the fees go to | the ProxyAdmin owner |
 | `HFT_FEE` | fee per send to Polkadex, in the token's units | `6e18` |
@@ -120,18 +145,21 @@ the environment, listed at the top of the script, and `script/MainnetChecks.sol`
 is sent: addresses EIP-55 checksummed and not zero, the relayer, the collector and the pauser not the Safe
 singleton, the host Ethereum mainnet's (`EVM-1`), the peer `pall_hft`, the units 1e6 for the token and 1 for USDT,
 each minimum send a multiple of its unit, from the minimum on Polkadex (1 PDEX, 0.01 USDT) to 100 times it, as an
-extra zero would need the Safe to fix, and each daily cap set and at least its minimum send. Each proxy takes its
-daily cap in `initialize`, and `PAUSER` is set before the handover, so the Safe signs nothing for either. Polkadex's
-state machine id comes from `StateMachine`, not from the environment.
+extra zero would need the Safe to fix, and each daily cap given twice, in its units (`DAILY_CAP_TOKEN`,
+`DAILY_CAP_WRAPPER`) and in whole tokens (`DAILY_CAP_TOKEN_WHOLE`, `DAILY_CAP_WRAPPER_WHOLE`). The two must agree,
+the whole tokens must be at most ten million, and the cap at least its minimum send, so a slip in the decimals or an
+extra zero fails. Each proxy takes its daily cap in `initialize`, and `PAUSER` is set before the handover, so the
+Safe signs nothing for either. Polkadex's state machine id comes from `StateMachine`, not from the environment.
 
 The launch has two phases, one run each, against the same Safe. Phase 1 deploys the USDT wrapper alone, with
 `DEPLOY_TOKEN=false DEPLOY_WRAPPER=true` and `MIN_SEND_WRAPPER=10000` (0.01 USDT, its minimum balance on
 Polkadex). Phase 2 deploys the PDEX token later, with `DEPLOY_TOKEN=true DEPLOY_WRAPPER=false` and
 `MIN_SEND_TOKEN=1000000000000000000` (1 PDEX, its existential deposit). Both flags are required and exactly one
 must be true, so a flag left over from the other phase cannot deploy a second live copy. Each run checks the Safe
-and its inputs, reads only the inputs of what it deploys (the `HFT_` ones, `MIN_SEND_TOKEN` and `DAILY_CAP_TOKEN`
-for the token, `USDT`, the `WHFT_` ones, `MIN_SEND_WRAPPER` and `DAILY_CAP_WRAPPER` for the wrapper), sets the
-minimum before the handover, and hands over and checks only what it deployed. VerifyMainnet takes the same flags.
+and its inputs, reads only the inputs of what it deploys (the `HFT_` ones, `MIN_SEND_TOKEN` and both
+`DAILY_CAP_TOKEN` values for the token, `USDT`, the `WHFT_` ones, `MIN_SEND_WRAPPER` and both `DAILY_CAP_WRAPPER`
+values for the wrapper), sets the minimum before the handover, and hands over and checks only what it deployed.
+VerifyMainnet takes the same flags.
 
 The Safe must be 3 of 5 with exactly the five `SAFE_OWNERS`, and its nonce must be at least 1. That nonce is the
 proof of life: before the deployment the owners sign and execute one transaction of zero value from the Safe to
@@ -153,10 +181,11 @@ Safe, or the Safe singleton, would otherwise take the owners for good.
    at the estimate times 1.3. That was before the daily cap and the pauser, which add the `setPauser` transaction
    and some deployment gas, so take the figures from a new dry run.
 3. Gate: `script/VerifyMainnet.s.sol` reads everything back from the chain, read only, with the same environment.
-   It checks the Safe again, that the Safe owns what the run deployed and its ProxyAdmins, and the relayer, fees,
-   units, minimum send, daily cap, pauser, collector, host, dispatcher, peer and data cap, and lists every address
-   it checked and every part it skipped. Nothing goes ahead on Polkadex until it passes. Phase 1 passes `WRAPPER`,
-   phase 2 `TOKEN`:
+   It checks the Safe again, that the Safe owns what the run deployed and its ProxyAdmins, that each
+   implementation's code is this build's, and the relayer, fees, units, minimum send, daily cap, pauser,
+   collector, host, dispatcher, peer and data cap, and lists every address it checked and every part it skipped.
+   Run it from the commit that was deployed, as it compares the code with its own build. Nothing goes ahead on
+   Polkadex until it passes. Phase 1 passes `WRAPPER`, phase 2 `TOKEN`:
 
    ```sh
    WRAPPER=<wrapper> forge script script/VerifyMainnet.s.sol --rpc-url <ethereum rpc>
@@ -179,7 +208,8 @@ FORK_RPC_URL=<rpc> FORK_RELAYER=<allowed relayer> HFT_PROXY=<token proxy> WHFT_P
 Polkadex go through the real handler, each against a state commitment stored for it on the fork, and refunds are
 of real sends that time out. Over the cap, or while paused, a delivery leaves no receipt and a refund is put back
 with its fee, without reverting. The same request and proof are delivered on the next UTC day, or once the owner
-unpauses, and the refund then goes through, its fee back to the sender. It takes the same environment:
+unpauses, and the refund then goes through, its fee back to the sender. The test delivers them again itself, so
+it shows the host's part only. The relayer's part is in [Relayer](#relayer). It takes the same environment:
 
 ```sh
 FORK_RPC_URL=<rpc> FORK_RELAYER=<allowed relayer> HFT_PROXY=<token proxy> WHFT_PROXY=<wrapper proxy> \
@@ -190,11 +220,12 @@ FORK_RPC_URL=<rpc> FORK_RELAYER=<allowed relayer> HFT_PROXY=<token proxy> WHFT_P
 phase 1 the wrapper alone, then phase 2 the token alone against the same Safe, each followed by VerifyMainnet, with
 both flags false and both true refused. Each run refuses a Safe with the wrong threshold, owners or nonce and
 inputs it cannot trust, among them a minimum send that is missing, zero, uneven, below the minimum on Polkadex or
-over 100 times it, while both bounds pass, a daily cap that is missing, zero or below the minimum send, and a
-pauser that is not checksummed or is the Safe singleton, and reads only its own inputs. VerifyMainnet fails on
-another minimum, another daily cap or another pauser, and once a ProxyAdmin is left outside the Safe. It is skipped
-unless `MAINNET_RPC_URL` is set, and expects `MIN_SEND_TOKEN`, `MIN_SEND_WRAPPER`, `DAILY_CAP_TOKEN` and
-`DAILY_CAP_WRAPPER` unset in the environment:
+over 100 times it, while both bounds pass, a daily cap that is missing, zero, not its whole tokens, over ten
+million whole tokens or below the minimum send, while the ceiling and the minimum pass, and a pauser that is not
+checksummed or is the Safe singleton, and reads only its own inputs. VerifyMainnet fails on another minimum,
+another daily cap, another pauser or an implementation that is not this build, and once a ProxyAdmin is left
+outside the Safe. It is skipped unless `MAINNET_RPC_URL` is set, and expects `MIN_SEND_TOKEN`, `MIN_SEND_WRAPPER`
+and the four `DAILY_CAP_` values unset in the environment:
 
 ```sh
 MAINNET_RPC_URL=<ethereum rpc> forge test --match-contract DeployMainnetTest

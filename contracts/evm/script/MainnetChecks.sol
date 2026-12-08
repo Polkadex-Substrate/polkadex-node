@@ -41,6 +41,10 @@ abstract contract MainnetChecks is Script {
     uint256 internal constant USDT_MIN_BALANCE = 10000;
     /// Polkadex: a minimum send over 100 times the minimum there is taken for extra zeros, as fixing it needs the Safe.
     uint256 internal constant MIN_SEND_CEILING = 100;
+    /// PDEX has 18 decimals here: the token's daily cap is DAILY_CAP_TOKEN_WHOLE times 10^18.
+    uint256 internal constant PDEX_DECIMALS = 18;
+    /// Polkadex: a daily cap over ten million whole tokens is taken for extra zeros. Raise it here if one must be more.
+    uint256 internal constant DAILY_CAP_CEILING = 10_000_000;
 
     struct Inputs {
         address safe;
@@ -71,8 +75,9 @@ abstract contract MainnetChecks is Script {
     /// a flag left over from the other phase cannot deploy a second live copy), each address EIP-55 checksummed and not
     /// zero, five distinct Safe owners, the relayer, the collector and the pauser not the Safe singleton, the host
     /// Ethereum mainnet's, the peer pall_hft, the units as expected, each minimum send a multiple of its unit, from the
-    /// minimum on Polkadex to 100 times it, and each daily cap at least its minimum send. A run reads only the inputs
-    /// of what it deploys. Polkadex's state machine id comes from StateMachine, not from the environment.
+    /// minimum on Polkadex to 100 times it, and each daily cap the same as its _WHOLE twin in whole tokens, at most
+    /// DAILY_CAP_CEILING of them and at least its minimum send. A run reads only the inputs of what it deploys.
+    /// Polkadex's state machine id comes from StateMachine, not from the environment.
     function inputs() internal view returns (Inputs memory i) {
         i.deployToken = vm.envBool("DEPLOY_TOKEN");
         i.deployWrapper = vm.envBool("DEPLOY_WRAPPER");
@@ -101,16 +106,17 @@ abstract contract MainnetChecks is Script {
             i.hftUnit = vm.envUint("HFT_UNIT");
             require(i.hftUnit == HFT_UNIT_EXPECTED, "HFT_UNIT is not 1e6");
             i.hftMin = minimum("MIN_SEND_TOKEN", i.hftUnit, PDEX_EXISTENTIAL_DEPOSIT);
-            i.hftCap = dailyCap("DAILY_CAP_TOKEN", i.hftMin);
+            i.hftCap = dailyCap("DAILY_CAP_TOKEN", PDEX_DECIMALS, i.hftMin);
         }
         if (i.deployWrapper) {
             i.usdt = contractAt("USDT");
             i.whftFee = vm.envUint("WHFT_FEE");
             i.whftUnit = vm.envUint("WHFT_UNIT");
-            uint256 unit = 10 ** (uint256(IERC20Metadata(i.usdt).decimals()) - USDT_DECIMALS_ON_POLKADEX);
+            uint256 decimals = IERC20Metadata(i.usdt).decimals();
+            uint256 unit = 10 ** (decimals - USDT_DECIMALS_ON_POLKADEX);
             require(i.whftUnit == unit, "WHFT_UNIT does not match USDT's decimals");
             i.whftMin = minimum("MIN_SEND_WRAPPER", i.whftUnit, USDT_MIN_BALANCE);
-            i.whftCap = dailyCap("DAILY_CAP_WRAPPER", i.whftMin);
+            i.whftCap = dailyCap("DAILY_CAP_WRAPPER", decimals, i.whftMin);
         }
         address singleton = singletonOf(i.safe);
         require(i.relayer != singleton && i.collector != singleton, "RELAYER or FEE_COLLECTOR is the Safe singleton");
@@ -132,10 +138,10 @@ abstract contract MainnetChecks is Script {
         require(safe.nonce() >= 1, "the Safe has not executed its proof of life yet");
     }
 
-    /// Everything a finished run must show: the Safe as above, and on each token it deployed the Safe as owner and as
-    /// ProxyAdmin owner, the relayer, the fee, unit, minimum send and daily cap, the pauser, the collector, host,
-    /// dispatcher and peer, no data allowed, and USDT under the wrapper. `token` or `wrapper` is 0 when the run did not
-    /// deploy it.
+    /// Everything a finished run must show: the Safe as above, and on each token it deployed the implementation this
+    /// checkout builds, the Safe as owner and as ProxyAdmin owner, the relayer, the fee, unit, minimum send and daily
+    /// cap, the pauser, the collector, host, dispatcher and peer, no data allowed, and USDT under the wrapper. `token`
+    /// or `wrapper` is 0 when the run did not deploy it.
     /// The output lists every address checked and every part skipped.
     function verify(Inputs memory i, address token, address wrapper) internal view {
         checkSafe(i);
@@ -143,11 +149,13 @@ abstract contract MainnetChecks is Script {
         require((token != address(0)) == i.deployToken, "DEPLOY_TOKEN and the token address disagree");
         require((wrapper != address(0)) == i.deployWrapper, "DEPLOY_WRAPPER and the wrapper address disagree");
         if (i.deployToken) {
+            checkBuild("token", token, "PolkadexHyperFungibleToken.sol:PolkadexHyperFungibleToken");
             checkToken("token", token, i, i.hftFee, i.hftUnit, i.hftMin, i.hftCap);
         } else {
             console.log("skipped the token: DEPLOY_TOKEN is false, TOKEN is not read");
         }
         if (i.deployWrapper) {
+            checkBuild("wrapper", wrapper, "PolkadexWrappedHyperFungibleToken.sol:PolkadexWrappedHyperFungibleToken");
             checkToken("wrapper", wrapper, i, i.whftFee, i.whftUnit, i.whftMin, i.whftCap);
             WHFT w = WHFT(payable(wrapper));
             require(w.underlying() == i.usdt && !w.isWeth(), "the wrapper does not lock USDT");
@@ -159,6 +167,15 @@ abstract contract MainnetChecks is Script {
         console.log("checked pauser", i.pauser);
         console.log("checked host", i.host, "dispatcher", i.dispatcher);
         console.log("verified: every check above passed");
+    }
+
+    /// The implementation behind `proxy` runs the code `artifact` builds to in this checkout, so the chain runs what
+    /// was reviewed. Checked before anything calls through the proxy. Run it from the commit that was deployed.
+    function checkBuild(string memory name, address proxy, string memory artifact) internal view {
+        address implementation = address(uint160(uint256(vm.load(proxy, ERC1967Utils.IMPLEMENTATION_SLOT))));
+        bool built = implementation.codehash == keccak256(vm.getDeployedCode(artifact));
+        require(built, string.concat("the ", name, " implementation is not this build"));
+        console.log(string.concat("checked the ", name, " implementation, this build"), implementation);
     }
 
     /// One token's checks (the same selectors on the wrapper), with the addresses checked in the output.
@@ -202,11 +219,17 @@ abstract contract MainnetChecks is Script {
     }
 
     /// The most the token in `name` may pay out or mint per UTC day, deliveries and timeout refunds together, in its
-    /// own units. Not zero, as a cap of 0 pays out nothing, and at least `minSend`, so that a slip in the decimals
-    /// fails here. It has no upper bound here: the owner picks it.
-    function dailyCap(string memory name, uint256 minSend) internal view returns (uint256 cap) {
+    /// own units of `decimals` decimals. The input `name`_WHOLE gives the same cap in whole tokens, so a slip in the
+    /// decimals fails here, at most DAILY_CAP_CEILING of them, so extra zeros typed in both fail too. Not zero, as a
+    /// cap of 0 pays out nothing, and at least `minSend`.
+    function dailyCap(string memory name, uint256 decimals, uint256 minSend) internal view returns (uint256 cap) {
+        string memory wholeName = string.concat(name, "_WHOLE");
         cap = vm.envOr(name, uint256(0));
+        uint256 whole = vm.envOr(wholeName, uint256(0));
         require(cap != 0, string.concat(name, " is missing or zero"));
+        require(whole != 0, string.concat(wholeName, " is missing or zero"));
+        require(whole <= DAILY_CAP_CEILING, string.concat(wholeName, " is over the ceiling"));
+        require(cap == whole * 10 ** decimals, string.concat(name, " is not ", wholeName, " whole tokens"));
         require(cap >= minSend, string.concat(name, " is below the minimum send"));
     }
 

@@ -20,11 +20,11 @@ import {PolkadexWrappedHyperFungibleToken as WHFT} from "../src/PolkadexWrappedH
 /// a dry run:
 ///     HFT_PROXY=0x... WHFT_PROXY=0x... RELAYER=0x... DAILY_CAP_TOKEN=... DAILY_CAP_WRAPPER=... \
 ///         forge script script/StageFees.s.sol --rpc-url <rpc> --sender <owner>
-/// Env: HFT_PROXY, WHFT_PROXY and RELAYER (required), DAILY_CAP_TOKEN and DAILY_CAP_WRAPPER (required and not 0, the
-/// most each pays out or mints per UTC day, in its own units), PAUSER (default none), FEE_COLLECTOR (default the
-/// owner), HFT_FEE (default 6e18), WHFT_FEE (default 1e6), HFT_UNIT (default 1e6, 18 decimals here to 12), WHFT_UNIT
-/// (default 1), MIN_SEND_TOKEN (default 1e18, 1 PDEX), MIN_SEND_WRAPPER (default 10000, 0.01 USDT), MAX_DATA_LENGTH
-/// (default 0).
+/// Env: HFT_PROXY, WHFT_PROXY and RELAYER (required), DAILY_CAP_TOKEN and DAILY_CAP_WRAPPER (required, the most each
+/// pays out or mints per UTC day, in its own units, at least its minimum send), PAUSER (default none), FEE_COLLECTOR
+/// (default the owner), HFT_FEE (default 6e18), WHFT_FEE (default 1e6), HFT_UNIT (default 1e6, 18 decimals here to
+/// 12), WHFT_UNIT (default 1), MIN_SEND_TOKEN (default 1e18, 1 PDEX), MIN_SEND_WRAPPER (default 10000, 0.01 USDT),
+/// MAX_DATA_LENGTH (default 0).
 contract StageFees is Script {
     function run() external {
         address hft = vm.envAddress("HFT_PROXY");
@@ -44,6 +44,7 @@ contract StageFees is Script {
         uint256 whftUnit = vm.envOr("WHFT_UNIT", uint256(1));
         uint256 hftMin = vm.envOr("MIN_SEND_TOKEN", uint256(1e18));
         uint256 whftMin = vm.envOr("MIN_SEND_WRAPPER", uint256(10000));
+        require(hftCap >= hftMin && whftCap >= whftMin, "a daily cap is below its minimum send");
         uint256 maxDataLength = vm.envOr("MAX_DATA_LENGTH", uint256(0));
         IERC20 wrapped = IERC20(WHFT(whft).underlying());
         bytes32 hftKept = kept(hft, polkadex, IERC20(hft).totalSupply());
