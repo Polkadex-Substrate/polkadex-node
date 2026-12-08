@@ -1,7 +1,7 @@
 // Copyright (C) Polytope Labs Ltd.
 // SPDX-License-Identifier: Apache-2.0
 // Modified by The Polkadex Authors in 2026: paid sends, size caps, minimum sends, an owner-set host, a relayer
-// allowlist.
+// allowlist, a daily cap on what is minted, a pause-only role.
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -20,6 +20,7 @@ import {OwnableUpgradeable} from "@openzeppelin/contracts-upgradeable/access/Own
 import {PausableUpgradeable} from "@openzeppelin/contracts-upgradeable/utils/PausableUpgradeable.sol";
 import {ERC165Upgradeable} from "@openzeppelin/contracts-upgradeable/utils/introspection/ERC165Upgradeable.sol";
 import {Initializable} from "@openzeppelin/contracts/proxy/utils/Initializable.sol";
+import {ERC1967Utils} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Utils.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 
@@ -30,6 +31,7 @@ import {IncomingPostRequest, PostRequestTimeout} from "@hyperbridge/core/interfa
 import {ICallDispatcher} from "@hyperbridge/core/interfaces/ICallDispatcher.sol";
 import {HyperApp} from "@hyperbridge/core/apps/HyperApp.sol";
 import {BridgeFees} from "./BridgeFees.sol";
+import {DailyCap} from "./DailyCap.sol";
 
 /**
  * @title PolkadexHyperFungibleToken
@@ -38,8 +40,9 @@ import {BridgeFees} from "./BridgeFees.sol";
  * destination, in this token, to the fee collector before the burn, and reverts while either is unset. `to` is
  * capped at 32 bytes and `data` at an owner-set length, and the owner can move the token to another host. Deliveries
  * and timeouts are taken only from relayers the owner allows, a send below the owner-set minimum for its
- * destination reverts, and ownership cannot be renounced. The storage is the upstream layout with the new state
- * after it, so an upstream proxy can upgrade to this contract.
+ * destination reverts, and ownership cannot be renounced. What deliveries and timeout refunds mint together is capped
+ * per UTC day by the owner, and a pauser the owner sets can pause but not unpause. The storage is the upstream layout
+ * with the new state after it, so an upstream proxy can upgrade to this contract.
  *
  * Upgradeable cross-chain fungible token that is its own bridge application. Each token deployment
  * is its own bridge application — no shared custody pool. Burns tokens on the source
@@ -62,6 +65,7 @@ contract PolkadexHyperFungibleToken is
 {
     using SafeERC20 for IERC20;
     using BridgeFees for BridgeFees.Config;
+    using DailyCap for DailyCap.State;
 
     /**
      * @title SendParams
@@ -132,6 +136,12 @@ contract PolkadexHyperFungibleToken is
     /// @notice Polkadex: thrown when a send is below the minimum for its destination
     error BelowMinimum(uint256 amount, uint256 minimum);
 
+    /// @notice Polkadex: thrown when an account that is neither the owner nor the pauser calls pause
+    error UnauthorizedPauser(address account);
+
+    /// @notice Polkadex: thrown when initializeDailyCap is called other than by the ProxyAdmin, in an upgrade
+    error NotProxyAdmin(address caller);
+
     /// @notice Address of the ISMP host contract on this chain
     address internal _host;
 
@@ -152,6 +162,12 @@ contract PolkadexHyperFungibleToken is
 
     /// @notice Polkadex: the smallest amount a send to each destination may carry, after the allowlist (0 for none)
     mapping(bytes => uint256) private _minAmounts;
+
+    /// @notice Polkadex: the most minted per UTC day and what was minted today, after the minimums
+    DailyCap.State private _dailyCap;
+
+    /// @notice Polkadex: the account that can pause besides the owner, after the daily cap (0 for none)
+    address private _pauser;
 
     /**
      * @notice Emitted when tokens are burned and a cross-chain transfer is dispatched
@@ -188,6 +204,9 @@ contract PolkadexHyperFungibleToken is
     /// @notice Polkadex: the owner set the minimum send to a destination
     event MinAmountSet(bytes dest, uint256 amount);
 
+    /// @notice Polkadex: the owner set the pauser, or cleared it with the zero address
+    event PauserSet(address indexed pauser);
+
     /// @notice Polkadex: a delivery or a timeout passes only when the relayer that submitted it is allowed
     modifier onlyRelayer(address relayer) {
         if (!_relayers[relayer]) revert UnauthorizedRelayer(relayer);
@@ -200,13 +219,31 @@ contract PolkadexHyperFungibleToken is
     }
 
     /**
-     * @notice Initializes the token with a name, symbol, and owner
+     * @notice Initializes the token with a name, symbol, owner and daily cap
      * @param name The name of the token
      * @param symbol The symbol of the token
      * @param initialOwner The address that will own this contract
+     * @param initialDailyCap Polkadex: the most deliveries and timeout refunds may mint per UTC day (0 for nothing)
      */
-    function initialize(string memory name, string memory symbol, address initialOwner) public virtual initializer {
+    function initialize(string memory name, string memory symbol, address initialOwner, uint256 initialDailyCap)
+        public
+        virtual
+        initializer
+    {
         __HyperFungibleToken_init(name, symbol, initialOwner);
+        _dailyCap.set(initialDailyCap);
+    }
+
+    /**
+     * @notice Polkadex: sets the daily cap on a proxy initialized before the cap existed, in the transaction that
+     * upgrades it: `ProxyAdmin.upgradeAndCall(proxy, implementation, abi.encodeCall(initializeDailyCap, (cap)))`. So
+     * the proxy never runs this implementation without a cap. Only the proxy's ProxyAdmin can call it, which it does
+     * only inside an upgrade, and only once.
+     * @param initialDailyCap The most deliveries and timeout refunds may mint per UTC day (0 for nothing)
+     */
+    function initializeDailyCap(uint256 initialDailyCap) external reinitializer(2) {
+        if (msg.sender != ERC1967Utils.getAdmin()) revert NotProxyAdmin(msg.sender);
+        _dailyCap.set(initialDailyCap);
     }
 
     /**
@@ -293,6 +330,40 @@ contract PolkadexHyperFungibleToken is
         return _minAmounts[dest];
     }
 
+    /// @notice Polkadex: sets the most deliveries and timeout refunds may mint per UTC day. 0 mints nothing, and a cap
+    /// below what was minted today leaves nothing for the rest of the day.
+    function setDailyCap(uint256 newDailyCap) external onlyOwner {
+        _dailyCap.set(newDailyCap);
+    }
+
+    /// @notice Polkadex: the most deliveries and timeout refunds may mint per UTC day
+    function dailyCap() external view returns (uint256) {
+        return _dailyCap.cap;
+    }
+
+    /// @notice Polkadex: what deliveries and timeout refunds minted today, UTC
+    function usedToday() external view returns (uint256) {
+        return _dailyCap.usedToday();
+    }
+
+    /// @notice Polkadex: what can still be minted today, UTC: a delivery or refund of more reverts until 00:00 UTC
+    function leftToday() external view returns (uint256) {
+        return _dailyCap.leftToday();
+    }
+
+    /// @notice Polkadex: sets the one account that can pause besides the owner, or clears it with the zero address.
+    /// It can call pause and nothing else: unpause stays with the owner. A pause also stops transfers of this token.
+    // forge-lint: disable-next-line(missing-zero-check)
+    function setPauser(address newPauser) external onlyOwner {
+        _pauser = newPauser;
+        emit PauserSet(newPauser);
+    }
+
+    /// @notice Polkadex: the account that can pause besides the owner, 0 when there is none
+    function pauser() external view returns (address) {
+        return _pauser;
+    }
+
     /// @notice Polkadex: always reverts, so the owner cannot be lost by mistake
     function renounceOwnership() public pure override {
         revert RenounceDisabled();
@@ -356,9 +427,10 @@ contract PolkadexHyperFungibleToken is
 
     /**
      * @notice Pauses all cross-chain operations (send and receive)
-     * @dev Only callable by the contract owner
+     * @dev Only callable by the contract owner. Polkadex: or by the pauser.
      */
-    function pause() external onlyOwner {
+    function pause() external {
+        if (msg.sender != owner() && msg.sender != _pauser) revert UnauthorizedPauser(msg.sender);
         _pause();
     }
 
@@ -460,6 +532,8 @@ contract PolkadexHyperFungibleToken is
 
         Message memory message = abi.decode(request.body, (Message));
         address beneficiary = _toAddr(message.to);
+        // Polkadex: counts against today's cap before anything is minted
+        _dailyCap.spend(message.amount);
         _mint(beneficiary, message.amount);
 
         if (message.data.length > 0) {
@@ -484,6 +558,8 @@ contract PolkadexHyperFungibleToken is
     {
         Message memory message = abi.decode(incoming.request.body, (Message));
         address refundee = _toAddr(message.from);
+        // Polkadex: a refund counts against today's cap like a delivery
+        _dailyCap.spend(message.amount);
         _mint(refundee, message.amount);
         emit Refunded({to: refundee, amount: message.amount});
     }
