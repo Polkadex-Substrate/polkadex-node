@@ -238,6 +238,17 @@ FORK_RPC_URL=<rpc> FORK_RELAYER=<allowed relayer> HFT_PROXY=<token proxy> WHFT_P
   forge test --match-contract ForkDailyCapTest
 ```
 
+On a chain with no proxies yet, it deploys a fresh proxy on the host in `FORK_HOST` in place of each proxy not
+given, with its daily cap in `initialize`, and sets the Polkadex peer, a fee, a collector and the relayer as
+DeployMainnet does. A fresh wrapper locks `FORK_UNDERLYING`, or a new 6-decimal test token when that is unset, and a
+fresh proxy allows `FORK_RELAYER`, or a relayer of its own. On a fork of Ethereum mainnet, against Hyperbridge's
+host and USDT there:
+
+```sh
+FORK_RPC_URL=<ethereum rpc> FORK_HOST=0x620128E2B19193d6Bd244a3AC8D3bBa0541B19c3 \
+  FORK_UNDERLYING=0xdAC17F958D2ee523a2206206994597C13D831ec7 forge test --match-contract ForkDailyCapTest
+```
+
 `test/DeployMainnet.t.sol` runs DeployMainnet on a fork of Ethereum mainnet with a mock Safe, as the launch does:
 phase 1 the wrapper alone, then phase 2 the token alone against the same Safe, each followed by VerifyMainnet, with
 both flags false and both true refused. Each run refuses a Safe with the wrong threshold, owners or nonce and
