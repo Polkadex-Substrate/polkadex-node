@@ -50,12 +50,12 @@ contract MockSafe {
 /// by VerifyMainnet. Each run refuses a Safe that is not 3 of 5 with the expected owners and a proof of life and
 /// inputs it cannot trust, among them a minimum send that is missing, zero, uneven, below the minimum on Polkadex or
 /// over 100 times it, a daily cap that is missing, zero, not the same number of whole tokens as its _WHOLE twin, over
-/// the ceiling or below the minimum send, and a pauser that is not checksummed, is the Safe singleton, or is the
-/// relayer, the fee collector or the Safe, and reads only its own inputs. Both flags false, or both true, are refused.
-/// VerifyMainnet fails on another minimum, daily cap or pauser, on an implementation that is not this build, and once a
-/// ProxyAdmin is left outside the Safe. The daily caps here are synthetic. Skipped unless MAINNET_RPC_URL is set, and
-/// expects MIN_SEND_TOKEN, MIN_SEND_WRAPPER and the DAILY_CAP_ inputs unset in the environment. One test only, as the
-/// scripts read the process environment.
+/// its asset's ceiling (100,000 whole tokens for each) or below the minimum send, and a pauser that is not checksummed,
+/// is the Safe singleton, or is the relayer, the fee collector or the Safe, and reads only its own inputs. Both flags
+/// false, or both true, are refused. VerifyMainnet fails on another minimum, daily cap or pauser, on an implementation
+/// that is not this build, and once a ProxyAdmin is left outside the Safe. The daily caps here are synthetic. Skipped
+/// unless MAINNET_RPC_URL is set, and expects MIN_SEND_TOKEN, MIN_SEND_WRAPPER and the DAILY_CAP_ inputs unset in the
+/// environment. One test only, as the scripts read the process environment.
 contract DeployMainnetTest is Test {
     address internal constant ISMP_HOST = 0x620128E2B19193d6Bd244a3AC8D3bBa0541B19c3;
     address internal constant CALL_DISPATCHER = 0xE2C7e576E26E0bE7aC97c6fE925bcDAbD87c4bEd;
@@ -111,8 +111,8 @@ contract DeployMainnetTest is Test {
         refusedInput(deployment, safe, "DAILY_CAP_WRAPPER_WHOLE", "1230", notWhole); // an extra zero in one of the two
         string[2] memory wrapperCap = ["DAILY_CAP_WRAPPER", "DAILY_CAP_WRAPPER_WHOLE"];
         string memory wrapperCapOver = "DAILY_CAP_WRAPPER_WHOLE is over the ceiling";
-        refusedInputs(deployment, safe, wrapperCap, ["10000001000000", "10000001"], wrapperCapOver);
-        passes(check, wrapperCap, ["10000000000000", "10000000"]); // ten million USDT, the ceiling
+        refusedInputs(deployment, safe, wrapperCap, ["100001000000", "100001"], wrapperCapOver);
+        passes(check, wrapperCap, ["100000000000", "100000"]); // 100,000 USDT, the wrapper's ceiling
         passes(check, wrapperCap, ["123000000", "123"]);
         refusedInput(deployment, safe, "MIN_SEND_WRAPPER", "0", "MIN_SEND_WRAPPER is missing or zero");
         refusedInput(deployment, safe, "MIN_SEND_WRAPPER", "1", "MIN_SEND_WRAPPER is below the minimum on Polkadex");
@@ -201,8 +201,10 @@ contract DeployMainnetTest is Test {
         refusedInput(deployment, safe, "DAILY_CAP_TOKEN", "123450000000000000000000", tokenNotWhole); // an extra zero
         string[2] memory tokenCap = ["DAILY_CAP_TOKEN", "DAILY_CAP_TOKEN_WHOLE"];
         string memory tokenCapOver = "DAILY_CAP_TOKEN_WHOLE is over the ceiling";
-        refusedInputs(deployment, safe, tokenCap, ["10000001000000000000000000", "10000001"], tokenCapOver);
-        passes(check, tokenCap, ["10000000000000000000000000", "10000000"]); // ten million PDEX, the ceiling
+        refusedInputs(deployment, safe, tokenCap, ["100001000000000000000000", "100001"], tokenCapOver);
+        // an extra zero typed in both, on the 12,345 PDEX cap below
+        refusedInputs(deployment, safe, tokenCap, ["123450000000000000000000", "123450"], tokenCapOver);
+        passes(check, tokenCap, ["100000000000000000000000", "100000"]); // 100,000 PDEX, the token's ceiling
         vm.setEnv("MIN_SEND_TOKEN", "100000000000000000000"); // 100 PDEX
         string memory capBelow = "DAILY_CAP_TOKEN is below the minimum send";
         refusedInputs(deployment, safe, tokenCap, ["99000000000000000000", "99"], capBelow);
