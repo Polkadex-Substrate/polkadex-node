@@ -50,11 +50,12 @@ contract MockSafe {
 /// by VerifyMainnet. Each run refuses a Safe that is not 3 of 5 with the expected owners and a proof of life and
 /// inputs it cannot trust, among them a minimum send that is missing, zero, uneven, below the minimum on Polkadex or
 /// over 100 times it, a daily cap that is missing, zero, not the same number of whole tokens as its _WHOLE twin, over
-/// the ceiling or below the minimum send, and a pauser that is not checksummed or is the Safe singleton, and reads only
-/// its own inputs. Both flags false, or both true, are refused. VerifyMainnet fails on another minimum, daily cap or
-/// pauser, on an implementation that is not this build, and once a ProxyAdmin is left outside the Safe. The daily caps
-/// here are synthetic. Skipped unless MAINNET_RPC_URL is set, and expects MIN_SEND_TOKEN, MIN_SEND_WRAPPER and the
-/// DAILY_CAP_ inputs unset in the environment. One test only, as the scripts read the process environment.
+/// the ceiling or below the minimum send, and a pauser that is not checksummed, is the Safe singleton, or is the
+/// relayer, the fee collector or the Safe, and reads only its own inputs. Both flags false, or both true, are refused.
+/// VerifyMainnet fails on another minimum, daily cap or pauser, on an implementation that is not this build, and once a
+/// ProxyAdmin is left outside the Safe. The daily caps here are synthetic. Skipped unless MAINNET_RPC_URL is set, and
+/// expects MIN_SEND_TOKEN, MIN_SEND_WRAPPER and the DAILY_CAP_ inputs unset in the environment. One test only, as the
+/// scripts read the process environment.
 contract DeployMainnetTest is Test {
     address internal constant ISMP_HOST = 0x620128E2B19193d6Bd244a3AC8D3bBa0541B19c3;
     address internal constant CALL_DISPATCHER = 0xE2C7e576E26E0bE7aC97c6fE925bcDAbD87c4bEd;
@@ -134,6 +135,11 @@ contract DeployMainnetTest is Test {
             deployment, safe, "PAUSER", vm.toLowercase(vm.toString(makeAddr("pauser"))), "PAUSER is not checksummed"
         );
         refusedInput(deployment, safe, "PAUSER", vm.toString(singleton), "PAUSER is the Safe singleton");
+        // a key of its own: not the relayer, not the fee collector, not the Safe
+        string memory notOwnKey = "PAUSER is the RELAYER, the FEE_COLLECTOR or the SAFE";
+        refusedInput(deployment, safe, "PAUSER", vm.toString(makeAddr("relayer")), notOwnKey);
+        refusedInput(deployment, safe, "PAUSER", vm.toString(makeAddr("collector")), notOwnKey);
+        refusedInput(deployment, safe, "PAUSER", vm.toString(address(safe)), notOwnKey);
         refusedInput(deployment, safe, "POLKADEX_PEER", "0x70616c6c5f686675", "POLKADEX_PEER is not pall_hft");
         refusedInput(deployment, safe, "WHFT_UNIT", "1000000", "WHFT_UNIT does not match USDT's decimals");
         unused(
