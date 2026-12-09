@@ -56,8 +56,8 @@ The two copies keep Polytope's Apache-2.0 notice and add one line saying they we
   relayer, see [Relayer](#relayer). The cap sits after the minimums.
 - The owner can set one pauser (`setPauser`, `pauser`, the zero address for none). It can call `pause` and
   nothing else, `unpause` stays with the owner. A pause stops sends, deliveries and timeout refunds, and on the
-  token also transfers. A delivery or refund refused while paused is kept by the host as above, so the same
-  request can be delivered again after the owner unpauses. The pauser sits after the cap.
+  token also transfers, see [Pauser](#pauser). A delivery or refund refused while paused is kept by the host as
+  above, so the same request can be delivered again after the owner unpauses. The pauser sits after the cap.
 - The new state comes after Polytope's storage, so an existing proxy of their contracts can upgrade in place.
 
 Three things follow from a daily cap. Two caps can leave within seconds of each other, one just before 00:00 UTC
@@ -70,6 +70,18 @@ transfers and timeout refunds are unchanged.
 
 Sends use timeout 0: a transfer then never expires and arrives whenever the relayer can deliver it, so it never
 needs a refund, which is why a `to` the peer cannot credit is refused up front.
+
+## Pauser
+
+A pause reaches further than the bridge. On the token it also stops every `transfer` and `transferFrom` of PDEX on
+Ethereum, by any holder, so whoever holds the pauser key can freeze all PDEX there until the Safe unpauses. On the
+wrapper it stops sends, deliveries and refunds, and USDT itself moves as usual. The pauser cannot unpause, but a
+stolen pauser key can pause again right after the Safe unpauses, as often as it likes.
+
+The way out is one Safe transaction that clears the pauser and unpauses: a Safe batch (MultiSend) of `setPauser(0)`
+and then `unpause`, on each contract the key can pause. The old key gets no moment in between to pause again, and
+once the batch is through it cannot pause at all. A new pauser, on a new key, can be set later with `setPauser`.
+`test_SafeBatchClearsThePauserAndUnpauses` in `test/PaidSends.t.sol` shows the batch on both contracts.
 
 ## Relayer
 

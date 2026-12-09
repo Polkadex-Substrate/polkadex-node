@@ -74,6 +74,17 @@ contract MockWETH is ERC20 {
 /// A recipient that cannot take ETH, so a WETH payout to it falls back to WETH itself.
 contract RefusesEth {}
 
+/// Stands in for the Safe as owner: makes its calls one after the other in one transaction, as a Safe batch
+/// (MultiSend) does, and reverts them all if one fails.
+contract MockSafeBatch {
+    function execute(address target, bytes[] calldata calls) external {
+        for (uint256 k = 0; k < calls.length; k++) {
+            (bool ok,) = target.call(calls[k]);
+            require(ok, "a batch call failed");
+        }
+    }
+}
+
 /// What both Polkadex token contracts share.
 interface IPaidSends {
     function send(HFT.SendParams calldata params) external payable;
@@ -921,6 +932,35 @@ abstract contract PaidSendsTest is Test {
         vm.prank(owner);
         token.pause(); // the owner always can
         assertTrue(token.paused());
+    }
+
+    // A stolen pauser key can pause again right after the owner unpauses. One Safe batch that clears the pauser and
+    // unpauses in the same transaction leaves the contract unpaused with no pauser, and the old key cannot pause again.
+    function test_SafeBatchClearsThePauserAndUnpauses() public {
+        MockSafeBatch safe = new MockSafeBatch();
+        vm.startPrank(owner);
+        token.setPauser(pauser);
+        token.transferOwnership(address(safe));
+        vm.stopPrank();
+        vm.prank(pauser);
+        token.pause();
+        bytes[] memory calls = new bytes[](1);
+        calls[0] = abi.encodeCall(IPaidSends.unpause, ());
+        safe.execute(address(token), calls);
+        assertFalse(token.paused());
+        vm.prank(pauser);
+        token.pause(); // unpausing alone leaves the key free to pause again at once
+        assertTrue(token.paused());
+        calls = new bytes[](2);
+        calls[0] = abi.encodeCall(IPaidSends.setPauser, (address(0)));
+        calls[1] = abi.encodeCall(IPaidSends.unpause, ());
+        safe.execute(address(token), calls);
+        assertFalse(token.paused());
+        assertEq(token.pauser(), address(0));
+        vm.expectRevert(abi.encodeWithSelector(HFT.UnauthorizedPauser.selector, pauser));
+        vm.prank(pauser);
+        token.pause();
+        assertFalse(token.paused());
     }
 
     // A proxy deployed with its cap is already at version 2, so initializeDailyCap never runs on it: not for a user,
