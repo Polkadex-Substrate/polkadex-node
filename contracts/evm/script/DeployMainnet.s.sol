@@ -55,14 +55,16 @@ import {MainnetChecks} from "./MainnetChecks.sol";
 ///                     PDEX's existential deposit there, to 100 PDEX: 1 PDEX is 1000000000000000000
 ///   DAILY_CAP_TOKEN   the most the token mints per UTC day, deliveries and timeout refunds together, in its own
 ///                     units, at least MIN_SEND_TOKEN
-///   DAILY_CAP_TOKEN_WHOLE   the same cap in whole PDEX, at most ten million, so a slip in the decimals fails
+///   DAILY_CAP_TOKEN_WHOLE   the same cap in whole PDEX, at most 100,000 (DAILY_CAP_CEILING_TOKEN), so a slip in the
+///                     decimals fails
 ///   USDT              the ERC-20 the wrapper locks
 ///   WHFT_FEE, WHFT_UNIT   the wrapper's fee for sends to Polkadex, in USDT, and its amount unit, 1 for USDT
 ///   MIN_SEND_WRAPPER  the smallest wrapper send to Polkadex, in USDT units, a multiple of WHFT_UNIT from 0.01 USDT,
 ///                     its minimum balance there, to 1 USDT: 0.01 USDT is 10000
 ///   DAILY_CAP_WRAPPER the most the wrapper pays out per UTC day, deliveries and timeout refunds together, in USDT
 ///                     units, at least MIN_SEND_WRAPPER
-///   DAILY_CAP_WRAPPER_WHOLE the same cap in whole USDT, at most ten million, so a slip in the decimals fails
+///   DAILY_CAP_WRAPPER_WHOLE the same cap in whole USDT, at most 100,000 (DAILY_CAP_CEILING_WRAPPER), so a slip in
+///                     the decimals fails
 contract DeployMainnet is MainnetChecks {
     function run() external returns (address token, address wrapper) {
         Inputs memory i = inputs();

@@ -43,8 +43,12 @@ abstract contract MainnetChecks is Script {
     uint256 internal constant MIN_SEND_CEILING = 100;
     /// PDEX has 18 decimals here: the token's daily cap is DAILY_CAP_TOKEN_WHOLE times 10^18.
     uint256 internal constant PDEX_DECIMALS = 18;
-    /// Polkadex: a daily cap over ten million whole tokens is taken for extra zeros. Raise it here if one must be more.
-    uint256 internal constant DAILY_CAP_CEILING = 10_000_000;
+    /// Polkadex: the token's daily cap may be at most this many whole PDEX, a bigger one is taken for extra zeros.
+    /// Raise it here if the cap must be more.
+    uint256 internal constant DAILY_CAP_CEILING_TOKEN = 100_000;
+    /// Polkadex: the wrapper's daily cap may be at most this many whole USDT, a bigger one is taken for extra zeros.
+    /// Raise it here if the cap must be more.
+    uint256 internal constant DAILY_CAP_CEILING_WRAPPER = 100_000;
 
     struct Inputs {
         address safe;
@@ -76,9 +80,9 @@ abstract contract MainnetChecks is Script {
     /// zero, five distinct Safe owners, the relayer, the collector and the pauser not the Safe singleton, the pauser a
     /// key of its own, not the relayer, the collector or the Safe, the host Ethereum mainnet's, the peer pall_hft, the
     /// units as expected, each minimum send a multiple of its unit, from the minimum on Polkadex to 100 times it, and
-    /// each daily cap the same as its _WHOLE twin in whole tokens, at most DAILY_CAP_CEILING of them and at least its
-    /// minimum send. A run reads only the inputs of what it deploys. Polkadex's state machine id comes from
-    /// StateMachine, not from the environment.
+    /// each daily cap the same as its _WHOLE twin in whole tokens, at most its asset's ceiling of them
+    /// (DAILY_CAP_CEILING_TOKEN, DAILY_CAP_CEILING_WRAPPER) and at least its minimum send. A run reads only the inputs
+    /// of what it deploys. Polkadex's state machine id comes from StateMachine, not from the environment.
     function inputs() internal view returns (Inputs memory i) {
         i.deployToken = vm.envBool("DEPLOY_TOKEN");
         i.deployWrapper = vm.envBool("DEPLOY_WRAPPER");
@@ -107,7 +111,7 @@ abstract contract MainnetChecks is Script {
             i.hftUnit = vm.envUint("HFT_UNIT");
             require(i.hftUnit == HFT_UNIT_EXPECTED, "HFT_UNIT is not 1e6");
             i.hftMin = minimum("MIN_SEND_TOKEN", i.hftUnit, PDEX_EXISTENTIAL_DEPOSIT);
-            i.hftCap = dailyCap("DAILY_CAP_TOKEN", PDEX_DECIMALS, i.hftMin);
+            i.hftCap = dailyCap("DAILY_CAP_TOKEN", PDEX_DECIMALS, i.hftMin, DAILY_CAP_CEILING_TOKEN);
         }
         if (i.deployWrapper) {
             i.usdt = contractAt("USDT");
@@ -117,7 +121,7 @@ abstract contract MainnetChecks is Script {
             uint256 unit = 10 ** (decimals - USDT_DECIMALS_ON_POLKADEX);
             require(i.whftUnit == unit, "WHFT_UNIT does not match USDT's decimals");
             i.whftMin = minimum("MIN_SEND_WRAPPER", i.whftUnit, USDT_MIN_BALANCE);
-            i.whftCap = dailyCap("DAILY_CAP_WRAPPER", decimals, i.whftMin);
+            i.whftCap = dailyCap("DAILY_CAP_WRAPPER", decimals, i.whftMin, DAILY_CAP_CEILING_WRAPPER);
         }
         address singleton = singletonOf(i.safe);
         require(i.relayer != singleton && i.collector != singleton, "RELAYER or FEE_COLLECTOR is the Safe singleton");
@@ -224,16 +228,20 @@ abstract contract MainnetChecks is Script {
 
     /// The most the token in `name` may pay out or mint per UTC day, deliveries and timeout refunds together, in its
     /// own units of `decimals` decimals. The input `name`_WHOLE gives the same cap in whole tokens, so a slip in the
-    /// decimals fails here. At most DAILY_CAP_CEILING of them, which stops a cap far too large, but an extra zero typed
-    /// in both still passes below it, so the whole tokens are logged for a check by eye. Not zero, as a cap of 0 pays
-    /// out nothing, and at least `minSend`.
-    function dailyCap(string memory name, uint256 decimals, uint256 minSend) internal view returns (uint256 cap) {
+    /// decimals fails here. At most `ceiling` of them, the asset's own ceiling, which stops a cap far too large, but an
+    /// extra zero typed in both still passes while it stays at or below the ceiling, so the whole tokens are logged for
+    /// a check by eye. Not zero, as a cap of 0 pays out nothing, and at least `minSend`.
+    function dailyCap(string memory name, uint256 decimals, uint256 minSend, uint256 ceiling)
+        internal
+        view
+        returns (uint256 cap)
+    {
         string memory wholeName = string.concat(name, "_WHOLE");
         cap = vm.envOr(name, uint256(0));
         uint256 whole = vm.envOr(wholeName, uint256(0));
         require(cap != 0, string.concat(name, " is missing or zero"));
         require(whole != 0, string.concat(wholeName, " is missing or zero"));
-        require(whole <= DAILY_CAP_CEILING, string.concat(wholeName, " is over the ceiling"));
+        require(whole <= ceiling, string.concat(wholeName, " is over the ceiling"));
         require(cap == whole * 10 ** decimals, string.concat(name, " is not ", wholeName, " whole tokens"));
         console.log(string.concat(wholeName, ", the daily cap in whole tokens"), whole);
         require(cap >= minSend, string.concat(name, " is below the minimum send"));

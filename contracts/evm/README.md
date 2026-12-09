@@ -150,11 +150,16 @@ singleton, the pauser a key of its own (not the relayer, the collector or the Sa
 (`EVM-1`), the peer `pall_hft`, the units 1e6 for the token and 1 for USDT, each minimum send a multiple of its
 unit, from the minimum on Polkadex (1 PDEX, 0.01 USDT) to 100 times it, as an extra zero would need the Safe to fix,
 and each daily cap given twice, in its units (`DAILY_CAP_TOKEN`, `DAILY_CAP_WRAPPER`) and in whole tokens
-(`DAILY_CAP_TOKEN_WHOLE`, `DAILY_CAP_WRAPPER_WHOLE`). The two must agree, the whole tokens must be at most ten
-million, and the cap at least its minimum send, so a slip in the decimals fails. An extra zero typed in both still
-passes below ten million, so the script logs each cap in whole tokens to check by eye. Each proxy takes its daily cap
-in `initialize`, and `PAUSER` is set before the handover, so the Safe signs nothing for either. Polkadex's state
-machine id comes from `StateMachine`, not from the environment.
+(`DAILY_CAP_TOKEN_WHOLE`, `DAILY_CAP_WRAPPER_WHOLE`). The two must agree, the whole tokens must be at most the
+asset's own ceiling, and the cap at least its minimum send, so a slip in the decimals fails. An extra zero typed in
+both still passes while it stays at or below the ceiling, so the script logs each cap in whole tokens to check by
+eye. Each proxy takes its daily cap in `initialize`, and `PAUSER` is set before the handover, so the Safe signs
+nothing for either. Polkadex's state machine id comes from `StateMachine`, not from the environment.
+
+| Asset | Unit | Minimum send | Daily cap ceiling, in `MainnetChecks.sol` |
+|---|---|---|---|
+| PDEX, the token | `1e6` | 1 PDEX to 100 PDEX | 100,000 PDEX, `DAILY_CAP_CEILING_TOKEN` |
+| USDT, the wrapper | `1` | 0.01 USDT to 1 USDT | 100,000 USDT, `DAILY_CAP_CEILING_WRAPPER` |
 
 The launch has two phases, one run each, against the same Safe. Phase 1 deploys the USDT wrapper alone, with
 `DEPLOY_TOKEN=false DEPLOY_WRAPPER=true` and `MIN_SEND_WRAPPER=10000` (0.01 USDT, its minimum balance on
@@ -225,12 +230,13 @@ FORK_RPC_URL=<rpc> FORK_RELAYER=<allowed relayer> HFT_PROXY=<token proxy> WHFT_P
 phase 1 the wrapper alone, then phase 2 the token alone against the same Safe, each followed by VerifyMainnet, with
 both flags false and both true refused. Each run refuses a Safe with the wrong threshold, owners or nonce and
 inputs it cannot trust, among them a minimum send that is missing, zero, uneven, below the minimum on Polkadex or
-over 100 times it, while both bounds pass, a daily cap that is missing, zero, not its whole tokens, over ten
-million whole tokens or below the minimum send, while the ceiling and the minimum pass, and a pauser that is not
-checksummed, is the Safe singleton, or is the relayer, the collector or the Safe, and reads only its own inputs.
-VerifyMainnet fails on another minimum, another daily cap, another pauser or an implementation that is not this
-build, and once a ProxyAdmin is left outside the Safe. It is skipped unless `MAINNET_RPC_URL` is set, and expects
-`MIN_SEND_TOKEN`, `MIN_SEND_WRAPPER` and the four `DAILY_CAP_` values unset in the environment:
+over 100 times it, while both bounds pass, a daily cap that is missing, zero, not its whole tokens, over its
+asset's ceiling (an extra zero typed in both among them) or below the minimum send, while the ceiling and the
+minimum pass, and a pauser that is not checksummed, is the Safe singleton, or is the relayer, the collector or the
+Safe, and reads only its own inputs. VerifyMainnet fails on another minimum, another daily cap, another pauser or an
+implementation that is not this build, and once a ProxyAdmin is left outside the Safe. It is skipped unless
+`MAINNET_RPC_URL` is set, and expects `MIN_SEND_TOKEN`, `MIN_SEND_WRAPPER` and the four `DAILY_CAP_` values unset
+in the environment:
 
 ```sh
 MAINNET_RPC_URL=<ethereum rpc> forge test --match-contract DeployMainnetTest
