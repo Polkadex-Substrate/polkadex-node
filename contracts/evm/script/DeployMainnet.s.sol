@@ -44,7 +44,8 @@ import {MainnetChecks} from "./MainnetChecks.sol";
 ///   SAFE_OWNERS       its five owners, comma separated without spaces
 ///   RELAYER           the relayer allowed to deliver requests and submit timeouts
 ///   FEE_COLLECTOR     the account the bridge fees go to
-///   PAUSER            the one account besides the Safe that can pause, and do nothing else: unpausing needs the Safe
+///   PAUSER            the one account besides the Safe that can pause, and do nothing else: unpausing needs the Safe.
+///                     A key of its own, not RELAYER, FEE_COLLECTOR or SAFE
 ///   ISMP_HOST         Hyperbridge's IsmpHost on Ethereum, from its official contract address list (must be EVM-1's)
 ///   CALL_DISPATCHER   Hyperbridge's CallDispatcher on Ethereum, from the same list
 ///   POLKADEX_PEER     the module id of the pallet on Polkadex, pall_hft as 0x70616c6c5f686674

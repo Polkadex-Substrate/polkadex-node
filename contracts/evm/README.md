@@ -146,14 +146,15 @@ HFT_PROXY=<token proxy> WHFT_PROXY=<wrapper proxy> RELAYER=<relayer> \
 `transferOwnership`. Both are single step, so the Safe signs nothing during the deployment. Every input comes from
 the environment, listed at the top of the script, and `script/MainnetChecks.sol` checks them all before anything
 is sent: addresses EIP-55 checksummed and not zero, the relayer, the collector and the pauser not the Safe
-singleton, the host Ethereum mainnet's (`EVM-1`), the peer `pall_hft`, the units 1e6 for the token and 1 for USDT,
-each minimum send a multiple of its unit, from the minimum on Polkadex (1 PDEX, 0.01 USDT) to 100 times it, as an
-extra zero would need the Safe to fix, and each daily cap given twice, in its units (`DAILY_CAP_TOKEN`,
-`DAILY_CAP_WRAPPER`) and in whole tokens (`DAILY_CAP_TOKEN_WHOLE`, `DAILY_CAP_WRAPPER_WHOLE`). The two must agree,
-the whole tokens must be at most ten million, and the cap at least its minimum send, so a slip in the decimals fails.
-An extra zero typed in both still passes below ten million, so the script logs each cap in whole tokens to check by
-eye. Each proxy takes its daily cap in `initialize`, and `PAUSER` is set before the handover, so the
-Safe signs nothing for either. Polkadex's state machine id comes from `StateMachine`, not from the environment.
+singleton, the pauser a key of its own (not the relayer, the collector or the Safe), the host Ethereum mainnet's
+(`EVM-1`), the peer `pall_hft`, the units 1e6 for the token and 1 for USDT, each minimum send a multiple of its
+unit, from the minimum on Polkadex (1 PDEX, 0.01 USDT) to 100 times it, as an extra zero would need the Safe to fix,
+and each daily cap given twice, in its units (`DAILY_CAP_TOKEN`, `DAILY_CAP_WRAPPER`) and in whole tokens
+(`DAILY_CAP_TOKEN_WHOLE`, `DAILY_CAP_WRAPPER_WHOLE`). The two must agree, the whole tokens must be at most ten
+million, and the cap at least its minimum send, so a slip in the decimals fails. An extra zero typed in both still
+passes below ten million, so the script logs each cap in whole tokens to check by eye. Each proxy takes its daily cap
+in `initialize`, and `PAUSER` is set before the handover, so the Safe signs nothing for either. Polkadex's state
+machine id comes from `StateMachine`, not from the environment.
 
 The launch has two phases, one run each, against the same Safe. Phase 1 deploys the USDT wrapper alone, with
 `DEPLOY_TOKEN=false DEPLOY_WRAPPER=true` and `MIN_SEND_WRAPPER=10000` (0.01 USDT, its minimum balance on
@@ -226,10 +227,10 @@ both flags false and both true refused. Each run refuses a Safe with the wrong t
 inputs it cannot trust, among them a minimum send that is missing, zero, uneven, below the minimum on Polkadex or
 over 100 times it, while both bounds pass, a daily cap that is missing, zero, not its whole tokens, over ten
 million whole tokens or below the minimum send, while the ceiling and the minimum pass, and a pauser that is not
-checksummed or is the Safe singleton, and reads only its own inputs. VerifyMainnet fails on another minimum,
-another daily cap, another pauser or an implementation that is not this build, and once a ProxyAdmin is left
-outside the Safe. It is skipped unless `MAINNET_RPC_URL` is set, and expects `MIN_SEND_TOKEN`, `MIN_SEND_WRAPPER`
-and the four `DAILY_CAP_` values unset in the environment:
+checksummed, is the Safe singleton, or is the relayer, the collector or the Safe, and reads only its own inputs.
+VerifyMainnet fails on another minimum, another daily cap, another pauser or an implementation that is not this
+build, and once a ProxyAdmin is left outside the Safe. It is skipped unless `MAINNET_RPC_URL` is set, and expects
+`MIN_SEND_TOKEN`, `MIN_SEND_WRAPPER` and the four `DAILY_CAP_` values unset in the environment:
 
 ```sh
 MAINNET_RPC_URL=<ethereum rpc> forge test --match-contract DeployMainnetTest

@@ -73,11 +73,12 @@ abstract contract MainnetChecks is Script {
 
     /// Every input from the environment, checked: DEPLOY_TOKEN and DEPLOY_WRAPPER (both required, exactly one true, so
     /// a flag left over from the other phase cannot deploy a second live copy), each address EIP-55 checksummed and not
-    /// zero, five distinct Safe owners, the relayer, the collector and the pauser not the Safe singleton, the host
-    /// Ethereum mainnet's, the peer pall_hft, the units as expected, each minimum send a multiple of its unit, from the
-    /// minimum on Polkadex to 100 times it, and each daily cap the same as its _WHOLE twin in whole tokens, at most
-    /// DAILY_CAP_CEILING of them and at least its minimum send. A run reads only the inputs of what it deploys.
-    /// Polkadex's state machine id comes from StateMachine, not from the environment.
+    /// zero, five distinct Safe owners, the relayer, the collector and the pauser not the Safe singleton, the pauser a
+    /// key of its own, not the relayer, the collector or the Safe, the host Ethereum mainnet's, the peer pall_hft, the
+    /// units as expected, each minimum send a multiple of its unit, from the minimum on Polkadex to 100 times it, and
+    /// each daily cap the same as its _WHOLE twin in whole tokens, at most DAILY_CAP_CEILING of them and at least its
+    /// minimum send. A run reads only the inputs of what it deploys. Polkadex's state machine id comes from
+    /// StateMachine, not from the environment.
     function inputs() internal view returns (Inputs memory i) {
         i.deployToken = vm.envBool("DEPLOY_TOKEN");
         i.deployWrapper = vm.envBool("DEPLOY_WRAPPER");
@@ -121,6 +122,9 @@ abstract contract MainnetChecks is Script {
         address singleton = singletonOf(i.safe);
         require(i.relayer != singleton && i.collector != singleton, "RELAYER or FEE_COLLECTOR is the Safe singleton");
         require(i.pauser != singleton, "PAUSER is the Safe singleton");
+        // a key of its own, so a stolen relayer or collector key cannot also pause, and the Safe can pause as the owner
+        bool ownKey = i.pauser != i.relayer && i.pauser != i.collector && i.pauser != i.safe;
+        require(ownKey, "PAUSER is the RELAYER, the FEE_COLLECTOR or the SAFE");
         require(keccak256(IHostId(i.host).host()) == keccak256(StateMachine.evm(1)), "ISMP_HOST is not EVM-1's host");
         require(keccak256(i.peer) == keccak256(PEER), "POLKADEX_PEER is not pall_hft");
     }
