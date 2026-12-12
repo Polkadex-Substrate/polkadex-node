@@ -5,6 +5,8 @@ name: Continuous Integration
 #               release.yml still pins protoc and rustup-init by sha256.
 #   build-test  mainnet runtime unit tests, cargo check of the node, and cargo check
 #               of the node with try-runtime and with runtime-benchmarks.
+#   forge-test  forge test in contracts/evm with a pinned Foundry. The fork tests
+#               skip themselves, as no RPC URL is set here.
 # Left out on purpose: rustfmt and clippy (fixing their findings would change the
 # runtime under soak), release builds and artifact uploads (release.yml does those),
 # and the parachain crates (no longer in the workspace).
@@ -40,6 +42,10 @@ env:
   PIN_RUSTUP_SHA256: "dda7234360b7f578ca8b0ddcb80145646fa61a67c1720a5abc7051b35c9fcb71"
   PIN_PROTOC_VER: "25.3"
   PIN_PROTOC_SHA256: "f853e691868d0557425ea290bf7ba6384eef2fa9b04c323afab49a770ba9da80"
+  # forge-test installs this Foundry release, sha256 checked before use. solc comes
+  # from contracts/evm/foundry.toml (0.8.30), and forge checks its download itself.
+  PIN_FOUNDRY_VER: "1.9.0"
+  PIN_FOUNDRY_SHA256: "8d17599b42e3139f1a9c171be3798c4ed8e743ae17b84cc3435e57bf2a51ae99"
   CARGO_INCREMENTAL: "0"
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   CARGO_TERM_COLOR: always
@@ -254,3 +260,37 @@ jobs:
         run: |
           df -h /
           du -sh target "${CARGO_HOME:-$HOME/.cargo}" "${RUSTUP_HOME:-$HOME/.rustup}" || true
+
+  # The EVM token contracts. Independent of the Rust jobs, so it runs alongside them.
+  forge-test:
+    name: Forge test (contracts/evm)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      # The three submodules under contracts/evm: OpenZeppelin Contracts and
+      # Contracts Upgradeable, and forge-std. Their own nested submodules are not needed.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - name: Install Foundry (pinned)
+        timeout-minutes: 10
+        run: |
+          base=https://github.com/foundry-rs/foundry/releases/download
+          curl --proto '=https' --tlsv1.2 -sSfL -o "$RUNNER_TEMP/foundry.tar.gz" \
+            "$base/v${PIN_FOUNDRY_VER}/foundry_v${PIN_FOUNDRY_VER}_linux_amd64.tar.gz"
+          echo "${PIN_FOUNDRY_SHA256}  $RUNNER_TEMP/foundry.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/foundry"
+          tar -xzf "$RUNNER_TEMP/foundry.tar.gz" -C "$RUNNER_TEMP/foundry" forge
+          rm -f "$RUNNER_TEMP/foundry.tar.gz"
+          echo "$RUNNER_TEMP/foundry" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/foundry/forge" --version
+
+      # Every test but the fork tests, which skip without FORK_RPC_URL or MAINNET_RPC_URL.
+      # -vvv prints a trace for any test that fails.
+      - name: forge test
+        working-directory: contracts/evm
+        timeout-minutes: 20
+        run: forge test -vvv

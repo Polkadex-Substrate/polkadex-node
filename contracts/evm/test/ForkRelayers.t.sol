@@ -12,7 +12,8 @@ import {Message, PostRequest} from "@hyperbridge/core/libraries/Message.sol";
 import {PolkadexHyperFungibleToken as HFT} from "../src/PolkadexHyperFungibleToken.sol";
 import {PolkadexWrappedHyperFungibleToken as WHFT} from "../src/PolkadexWrappedHyperFungibleToken.sol";
 
-/// The host's parameters as EvmHost returns them. Only `handler` is read here.
+/// The host's parameters as EvmHost returns them. The fork tests read `feeToken`, `handler`, `challengePeriod` and
+/// `stateMachines`.
 struct HostParams {
     address feeToken;
     address admin;
@@ -42,15 +43,12 @@ interface IEvmHost {
     function dispatchTimeOut(PostRequestTimeout memory timeout, FeeMetadata memory meta, bytes32 commitment) external;
 }
 
-/// On a fork of a live chain: the deployed proxies run this branch's implementation (upgraded on the fork by whoever
-/// owns their ProxyAdmin), then the real host drives a delivery and a timeout from a relayer the token has not
-/// allowed, and from the allowed one. Refused, the delivery leaves no receipt and the timeout is put back, without
-/// reverting, and the allowed relayer then completes both. Skipped unless FORK_RPC_URL is set.
-/// Env: FORK_RPC_URL, FORK_RELAYER (allowed on the proxies), HFT_PROXY and WHFT_PROXY (each optional).
-contract ForkRelayersTest is Test {
+/// A fork of a live chain whose deployed proxies run this branch's implementation, upgraded on the fork by whoever owns
+/// their ProxyAdmin. Skipped unless FORK_RPC_URL is set.
+abstract contract ForkBranch is Test {
     bytes internal constant POLKADEX = "SUBSTRATE-PDEX";
-    address internal stranger = makeAddr("stranger");
-    address internal recipient = makeAddr("recipient");
+    /// Where OpenZeppelin's Initializable keeps the initialized version, 2 once a proxy has its daily cap.
+    bytes32 internal constant INITIALIZABLE_SLOT = 0xf0c57e16840df040f15088dc2f81fe391c3923bec73e23a9662efc9c229c6a00;
     bool internal forked;
 
     function setUp() public {
@@ -59,27 +57,48 @@ contract ForkRelayersTest is Test {
         if (forked) vm.createSelectFork(rpc);
     }
 
+    /// The deployed proxy upgraded to `implementation` as the owner of its ProxyAdmin, with its daily cap set to `cap`:
+    /// by initializeDailyCap in the same transaction, or by its owner once it already has a cap.
+    function onBranch(address proxy, address implementation, uint256 cap) internal {
+        ProxyAdmin admin = ProxyAdmin(address(uint160(uint256(vm.load(proxy, ERC1967Utils.ADMIN_SLOT)))));
+        bool hasCap = (uint256(vm.load(proxy, INITIALIZABLE_SLOT)) & type(uint64).max) >= 2;
+        bytes memory data = hasCap ? bytes("") : abi.encodeCall(HFT.initializeDailyCap, (cap));
+        vm.prank(admin.owner());
+        admin.upgradeAndCall(ITransparentUpgradeableProxy(proxy), implementation, data);
+        if (hasCap) {
+            vm.prank(HFT(proxy).owner());
+            HFT(proxy).setDailyCap(cap);
+        }
+        assertEq(HFT(proxy).dailyCap(), cap);
+    }
+
+    function body(bytes memory from, bytes memory to, uint256 amount) internal pure returns (bytes memory) {
+        return abi.encode(HFT.Message({from: from, to: to, amount: amount, data: ""}));
+    }
+}
+
+/// On a fork of a live chain, the real host drives a delivery and a timeout from a relayer the token has not allowed,
+/// and from the allowed one. Refused, the delivery leaves no receipt and the timeout is put back, without reverting,
+/// and the allowed relayer then completes both. The daily cap is left out of the way. Skipped unless FORK_RPC_URL is
+/// set. Env: FORK_RPC_URL, FORK_RELAYER (allowed on the proxies), HFT_PROXY and WHFT_PROXY (each optional).
+contract ForkRelayersTest is ForkBranch {
+    address internal stranger = makeAddr("stranger");
+    address internal recipient = makeAddr("recipient");
+
     function test_Fork_TokenRefusesStrangerAndKeepsRequest() public {
         address proxy = vm.envOr("HFT_PROXY", address(0));
         vm.skip(!forked || proxy == address(0));
-        onBranch(proxy, address(new HFT()));
+        onBranch(proxy, address(new HFT()), type(uint256).max);
         refusedThenAccepted(proxy, proxy, 1e18);
     }
 
     function test_Fork_WrapperRefusesStrangerAndKeepsRequest() public {
         address proxy = vm.envOr("WHFT_PROXY", address(0));
         vm.skip(!forked || proxy == address(0));
-        onBranch(proxy, address(new WHFT()));
+        onBranch(proxy, address(new WHFT()), type(uint256).max);
         address underlying = WHFT(payable(proxy)).underlying();
         deal(underlying, proxy, IERC20(underlying).balanceOf(proxy) + 2e6); // what the delivery and the refund pay out
         refusedThenAccepted(proxy, underlying, 1e6);
-    }
-
-    /// The deployed proxy upgraded to `implementation`, as the owner of its ProxyAdmin.
-    function onBranch(address proxy, address implementation) internal {
-        ProxyAdmin admin = ProxyAdmin(address(uint160(uint256(vm.load(proxy, ERC1967Utils.ADMIN_SLOT)))));
-        vm.prank(admin.owner());
-        admin.upgradeAndCall(ITransparentUpgradeableProxy(proxy), implementation, "");
     }
 
     /// `amount` of `asset` for `recipient`, once delivered from Polkadex and once refunded by a timeout: each refused
@@ -138,9 +157,5 @@ contract ForkRelayersTest is Test {
         host.dispatchTimeOut(PostRequestTimeout({request: sent, relayer: relayer}), meta, sentCommitment);
         assertEq(host.requestCommitments(sentCommitment).sender, address(0));
         assertEq(IERC20(asset).balanceOf(recipient), held + 2 * amount);
-    }
-
-    function body(bytes memory from, bytes memory to, uint256 amount) internal pure returns (bytes memory) {
-        return abi.encode(HFT.Message({from: from, to: to, amount: amount, data: ""}));
     }
 }
