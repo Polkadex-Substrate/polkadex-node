@@ -35,4 +35,4 @@ The output shows the three calls above. The Polkadot block hash at #34,360,687 c
 
 ## Tested before the vote
 
-The same three calls went through a full rehearsal on a copy of mainnet: the Council motion, the Technical Committee fast track, the vote, and the dispatch as Root. All three calls applied, and the first finality update from Polkadot was then accepted. The final batch was checked again against the live chain before it was submitted.
+The same three calls went through a full rehearsal on a copy of mainnet: the Council motion, the Technical Committee fast track, the vote, and the dispatch as Root. All three calls applied, and the first finality update from Polkadot was then accepted. The final batch was checked again against the live chain before it was submitted. This exact batch, with its Polkadot starting block, passed the same rehearsal on 18 Dec 2026.
